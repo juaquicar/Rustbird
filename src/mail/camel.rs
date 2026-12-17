@@ -2,7 +2,7 @@
 //! from the root message; only new objects and newly allocated strings are freed.
 use super::{Attachment, Mail};
 use crate::Result;
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr::{null, null_mut};
 type P = *mut c_void;
 type Str = *const c_char;
@@ -32,6 +32,9 @@ unsafe extern "C" {
     fn camel_mime_message_get_date(o: P, offset: *mut i32) -> i64;
     fn camel_medium_get_header(o: P, key: Str) -> Str;
     fn camel_header_decode_string(s: Str, charset: Str) -> *mut c_char;
+    fn camel_internet_address_new() -> P;
+    fn camel_address_decode(o: P, header: Str) -> i32;
+    fn camel_internet_address_get(o: P, index: i32, name: *mut Str, address: *mut Str) -> i32;
     fn camel_medium_get_content(o: P) -> P;
     fn camel_multipart_get_type() -> usize;
     fn camel_multipart_get_number(o: P) -> u32;
@@ -68,12 +71,65 @@ unsafe fn copy(p: Str) -> String {
             .replace(['\r', '\n'], " ")
     }
 }
-fn html_text(data: Vec<u8>) -> String {
+
+/// Copy the names and addresses before releasing the owning object.
+fn mailboxes(header: &str) -> Result<Vec<(String, String)>> {
+    // Camel 64 can consume the last member of a group as the name of the
+    // terminating semicolon. Separate it as a mailbox, preserving quoted names.
+    let mut raw = header.as_bytes().to_vec();
+    if header.contains(';') {
+        let mut quoted = false;
+        let mut escaped = false;
+        for ch in &mut raw {
+            if escaped {
+                escaped = false;
+            } else if *ch == b'\\' {
+                escaped = true;
+            } else if *ch == b'"' {
+                quoted = !quoted;
+            } else if !quoted && *ch == b';' {
+                *ch = b',';
+            }
+        }
+    }
+    let raw = CString::new(raw)?;
+    let mut result = Vec::new();
+    unsafe {
+        let list = Object(camel_internet_address_new());
+        let count = camel_address_decode(list.0, raw.as_ptr());
+        if count < 0 {
+            return Err("No se pudieron leer las direcciones".into());
+        }
+        for i in 0..count {
+            let (mut name, mut addr) = (null(), null());
+            if camel_internet_address_get(list.0, i, &mut name, &mut addr) != 0 {
+                result.push((copy(name), copy(addr)));
+            }
+        }
+    }
+    Ok(result)
+}
+
+pub(super) fn addresses(header: &str) -> Result<Vec<String>> {
+    if header.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    if header.contains(['\r', '\n', '\0']) {
+        return Err("Cabecera de direcciones no válida".into());
+    }
+    Ok(mailboxes(header)?
+        .into_iter()
+        .map(|(_, addr)| addr)
+        .filter(|addr| super::valid_address(addr))
+        .collect())
+}
+
+pub(super) fn html_text(data: &[u8]) -> String {
     if data.is_empty() {
         return String::new();
     }
     unsafe {
-        let data = &mut [b"<html><body>".as_slice(), &data, b"</body></html>"].concat();
+        let data = &mut [b"<html><body>".as_slice(), data, b"</body></html>"].concat();
         let filter = Object(camel_mime_filter_html_new());
         let (mut output, mut len, mut pre) = (null_mut(), 0, 0);
         camel_mime_filter_filter(
@@ -111,16 +167,51 @@ pub(super) fn parse(raw: &[u8]) -> Result<Mail> {
             g_free(decoded.cast());
             s
         };
+        let address_header = |key: &CStr| {
+            let p = camel_medium_get_header(msg.0, key.as_ptr());
+            let raw = copy(p);
+            if !raw.contains("=?") {
+                return raw;
+            }
+            // Decode encoded words in their original context. A comma in a
+            // display name must not create another recipient on reply.
+            let Ok(entries) = mailboxes(&raw) else {
+                return raw;
+            };
+            entries
+                .into_iter()
+                .map(|(name, addr)| {
+                    if name.is_empty() {
+                        addr
+                    } else {
+                        let name = name.replace('\\', "\\\\").replace('"', "\\\"");
+                        format!("\"{name}\" <{addr}>")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         let status = u32::from_str_radix(&header(c"X-Mozilla-Status"), 16).unwrap_or(0);
+        let mut parent = header(c"In-Reply-To");
+        if parent.is_empty() {
+            parent = header(c"References");
+        }
+        let parent = parent
+            .rsplit_once('<')
+            .and_then(|(_, id)| id.split_once('>'))
+            .map(|(id, _)| id)
+            .or_else(|| parent.split_ascii_whitespace().last())
+            .unwrap_or_default()
+            .trim();
         let mut m = Mail {
-            sender: header(c"From"),
-            to: header(c"To"),
-            cc: header(c"Cc"),
+            sender: address_header(c"From"),
+            to: address_header(c"To"),
+            cc: address_header(c"Cc"),
             bcc: header(c"Bcc"),
             subject: copy(camel_mime_message_get_subject(msg.0)),
             message_id: header(c"Message-ID").trim_matches(['<', '>']).to_owned(),
-            reply_to: header(c"Reply-To"),
-            parent: header(c"In-Reply-To").trim_matches(['<', '>']).to_owned(),
+            reply_to: address_header(c"Reply-To"),
+            parent: parent.to_owned(),
             date: camel_mime_message_get_date(msg.0, null_mut()),
             expunged: status & 8 != 0,
             read: status & 1 != 0 || header(c"Status").contains('R'),
@@ -128,7 +219,6 @@ pub(super) fn parse(raw: &[u8]) -> Result<Mail> {
             ..Mail::default()
         };
         let mut parts = vec![msg.0];
-        let mut html = None;
         let mut visited = 0;
         while let Some(part) = parts.pop() {
             visited += 1;
@@ -161,7 +251,7 @@ pub(super) fn parse(raw: &[u8]) -> Result<Mail> {
             let file = !name.is_empty()
                 || (!plain && !is_html)
                 || copy(camel_mime_part_get_disposition(part)).eq_ignore_ascii_case("attachment");
-            if !file && (!m.body.is_empty() || (is_html && html.is_some())) {
+            if !file && ((plain && !m.body.is_empty()) || (is_html && m.html.is_some())) {
                 continue;
             }
             let out = Object(camel_stream_mem_new());
@@ -198,14 +288,14 @@ pub(super) fn parse(raw: &[u8]) -> Result<Mail> {
                 if plain {
                     m.body = text
                 } else {
-                    html = Some(text)
+                    m.html = Some(text)
                 }
             }
         }
         if m.body.is_empty()
-            && let Some(s) = html
+            && let Some(s) = &m.html
         {
-            m.body = html_text(s.into_bytes())
+            m.body = html_text(s.as_bytes())
         }
         Ok(m)
     }

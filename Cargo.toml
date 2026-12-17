@@ -1,12 +1,13 @@
 [package]
 name = "rustbird"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Cliente de correo nativo para Ubuntu"
 license = "MIT"
 publish = false
 
 [dependencies]
+libc = "0.2"
 base64 = "0.22"
 encoding_rs = "0.8"
 blake3 = "1.8"

@@ -4,8 +4,9 @@ use crate::{
     sqlite::{Db, Value::*},
 };
 use std::{
-    fs::File,
+    fs::{File, OpenOptions},
     io::{BufRead, BufReader, Read},
+    os::unix::fs::OpenOptionsExt,
     path::Path,
 };
 
@@ -22,6 +23,8 @@ pub struct Item {
     pub read: bool,
     pub starred: bool,
     pub attached: bool,
+    pub tags: u8,
+    pub html: bool,
 }
 #[derive(Default, Debug)]
 pub struct Report {
@@ -39,14 +42,48 @@ impl std::fmt::Display for Report {
     }
 }
 pub const PAGE: i64 = 40;
+pub const TAGS: [&str; 5] = [
+    "Importante",
+    "Trabajo",
+    "Personal",
+    "Por hacer",
+    "Más tarde",
+];
 impl Store {
+    pub(crate) fn connection(&self) -> &Db {
+        &self.0
+    }
     pub fn open(path: &Path) -> Result<Self> {
         let db = Db::open(path)?;
         db.exec("PRAGMA journal_mode=WAL", &[])?;
         db.exec("PRAGMA foreign_keys=ON", &[])?;
         let version = db.query("PRAGMA user_version", &[], |r| r.int(0))?[0];
-        if version > 2 {
+        if version > 3 {
             return Err("Perfil de una versión posterior".into());
+        }
+        if (1..3).contains(&version) && path != Path::new(":memory:") {
+            // VACUUM INTO includes committed WAL data. Reserve a new private
+            // file so we cannot overwrite an existing backup or follow a link.
+            let stamp = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
+            let backup = path.with_extension(format!("pre-v3-{stamp}.sqlite3"));
+            let filename = backup
+                .to_str()
+                .ok_or("Ruta del perfil no compatible con UTF-8")?;
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&backup)?;
+            if let Err(e) = db.exec("VACUUM INTO ?", &[Text(filename)]).and_then(|_| {
+                file.sync_all()?;
+                Ok(())
+            }) {
+                let _ = std::fs::remove_file(backup);
+                return Err(format!(
+                    "Falló la copia de seguridad. Se conserva el formato anterior ({e})"
+                )
+                .into());
+            }
         }
         if version == 0 {
             db.write(|| {
@@ -88,7 +125,75 @@ impl Store {
                 Ok(())
             })?;
         }
+        if version < 3 {
+            crate::conversations::upgrade(&db)?;
+        }
+        db.exec("CREATE TABLE IF NOT EXISTS local_folders(key TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL)",&[])?;
         Ok(Self(db))
+    }
+    pub fn ensure_folder(&self, name: &str) -> Result<String> {
+        let name = name.trim();
+        if name.is_empty()
+            || name.len() > 4096
+            || name.chars().any(char::is_control)
+            || name.split('/').any(|p| matches!(p.trim(), "" | "." | ".."))
+        {
+            return Err("Escribe un nombre de carpeta válido".into());
+        }
+        let key = format!("local-{}", blake3::hash(name.as_bytes()).to_hex());
+        self.0.exec(
+            "INSERT INTO local_folders(key,name) VALUES(?,?) ON CONFLICT(key) DO NOTHING",
+            &[Text(&key), Text(name)],
+        )?;
+        Ok(key)
+    }
+    pub fn folders(&self) -> Result<Vec<(String, String)>> {
+        self.0.query(
+            "SELECT key,name FROM local_folders ORDER BY name COLLATE NOCASE",
+            &[],
+            |row| (row.text(0), row.text(1)),
+        )
+    }
+    pub fn move_messages(&self, ids: &[i64], folder: &str) -> Result<()> {
+        if !matches!(folder, "inbox" | "archive")
+            && !self.folders()?.iter().any(|(key, _)| key == folder)
+        {
+            return Err("Carpeta desconocida".into());
+        }
+        self.0.write(||{
+            for id in ids {
+                if self.0.exec("UPDATE mail SET folder=?,previous=NULL WHERE id=? AND folder NOT IN ('trash','drafts','sending','outbox')",&[Text(folder),Int(*id)])?==0 {
+                    return Err("No se puede mover desde Borradores, Salida o Papelera".into())
+                }
+            }
+            Ok(())
+        })
+    }
+    pub fn set_tag(&self, ids: &[i64], index: u8, enabled: bool) -> Result<()> {
+        if index > 4 {
+            return Err("Etiqueta desconocida".into());
+        }
+        let bit = 1_i64 << index;
+        self.0.write(|| {
+            for id in ids {
+                if self.0.exec(
+                    "UPDATE mail SET tags=(tags & ?) | ? WHERE id=?",
+                    &[Int(!bit), Int(if enabled { bit } else { 0 }), Int(*id)],
+                )? != 1
+                {
+                    return Err("Mensaje desconocido".into());
+                }
+            }
+            Ok(())
+        })
+    }
+    pub fn bulk(&self, ids: &[i64], op: &str) -> Result<()> {
+        self.0.write(|| {
+            for id in ids {
+                self.action(*id, op)?;
+            }
+            Ok(())
+        })
     }
     pub fn setting(&self, key: &str) -> Result<String> {
         Ok(self
@@ -113,8 +218,31 @@ impl Store {
         })
     }
 
+    pub fn received_id(&self, raw: &[u8], folder: &str) -> Result<Option<i64>> {
+        let hash = Self::message_hash(raw, folder);
+        Ok(self
+            .0
+            .query(
+                "SELECT id FROM mail WHERE hash=?",
+                &[Bytes(hash.as_bytes())],
+                |r| r.int(0),
+            )?
+            .pop())
+    }
+    fn message_hash(raw: &[u8], folder: &str) -> blake3::Hash {
+        // Preserve the same message in independent imported or IMAP folders.
+        // Keep the original INBOX hash across upgrades and local moves.
+        if folder.starts_with("local-") {
+            blake3::Hasher::new_derive_key("rustbird scoped mail v1")
+                .update(folder.as_bytes())
+                .update(raw)
+                .finalize()
+        } else {
+            blake3::hash(raw)
+        }
+    }
     fn insert(&self, raw: &[u8], m: &Mail, folder: &str) -> Result<Option<i64>> {
-        let hash = blake3::hash(raw);
+        let hash = Self::message_hash(raw, folder);
         let recipient = if m.cc.is_empty() {
             m.to.clone()
         } else {
@@ -139,7 +267,7 @@ impl Store {
                 Text(&m.subject),
                 Text(&preview),
                 Int(m.date),
-                Int(i64::from(m.read || folder!="inbox")),
+                Int(i64::from(m.read || matches!(folder,"sent"|"drafts"|"outbox"))),
                 Int(m.starred.into()),
                 Int((!m.files.is_empty()).into()),
             ],
@@ -160,6 +288,7 @@ impl Store {
                 Text(&m.body),
             ],
         )?;
+        crate::conversations::index(&self.0, id, m)?;
         Self::index_files(&self.0, id, m)?;
         Ok(Some(id))
     }
@@ -208,7 +337,7 @@ impl Store {
         self.0.write(|| {
             if let Some(id) = replace_draft
                 && self.0.exec(
-                    "DELETE FROM mail WHERE id=? AND folder='drafts'",
+                    "DELETE FROM mail WHERE id=? AND folder IN ('drafts','outbox')",
                     &[Int(id)],
                 )? == 0
             {
@@ -218,22 +347,28 @@ impl Store {
                 .ok_or_else(|| "Mensaje ya guardado".into())
         })
     }
-    pub fn mark_sent(&self, draft: i64) -> Result<()> {
-        if self.0.exec(
-            "UPDATE mail SET folder='sent' WHERE id=? AND folder='drafts'",
-            &[Int(draft)],
-        )? != 1
-        {
-            return Err("No se encontró el borrador enviado".into());
-        }
-        Ok(())
-    }
     pub fn receive(&self, raw: &[u8], read: bool, starred: bool) -> Result<bool> {
+        self.receive_into(raw, read, starred, "inbox")
+    }
+    pub fn receive_into(
+        &self,
+        raw: &[u8],
+        read: bool,
+        starred: bool,
+        folder: &str,
+    ) -> Result<bool> {
         let mut m = mail::parse(raw)?;
         m.read = read;
         m.starred = starred;
-        self.0
-            .write(|| Ok(self.insert(raw, &m, "inbox")?.is_some()))
+        self.0.write(|| {
+            let Some(id) = self.insert(raw, &m, folder)? else {
+                return Ok(false);
+            };
+            if folder == "inbox" {
+                crate::rules::incoming(self, id, &m)?;
+            }
+            Ok(true)
+        })
     }
 
     pub fn raw(&self, id: i64) -> Result<Vec<u8>> {
@@ -254,7 +389,7 @@ impl Store {
             "unread" => "UPDATE mail SET seen=0 WHERE id=?",
             "archive" => "UPDATE mail SET folder='archive' WHERE id=? AND folder='inbox'",
             "trash" => {
-                "UPDATE mail SET previous=folder,folder='trash' WHERE id=? AND folder!='trash'"
+                "UPDATE mail SET previous=folder,folder='trash' WHERE id=? AND folder NOT IN ('trash','sending')"
             }
             "restore" => {
                 "UPDATE mail SET folder=CASE WHEN folder='trash' THEN coalesce(previous,'inbox') ELSE 'inbox' END,previous=NULL WHERE id=? AND folder IN ('trash','archive')"
@@ -272,13 +407,22 @@ impl Store {
         )?[0])
     }
     pub fn list(&self, folder: &str, query: &str, page: i64) -> Result<Vec<Item>> {
+        self.ordered(folder, query, page, "recent")
+    }
+    pub fn ordered(&self, folder: &str, query: &str, page: i64, sort: &str) -> Result<Vec<Item>> {
         let mut sql = String::from(
-            "SELECT id,folder,sender,recipient,subject,preview,stamp,seen,star,attached FROM mail WHERE ",
+            "SELECT id,folder,sender,recipient,subject,preview,stamp,seen,star,attached,tags,(SELECT html FROM links WHERE links.id=mail.id) FROM mail WHERE ",
         );
         let mut params = Vec::new();
         match folder {
+            "outbox" => sql.push_str("folder IN ('sending','outbox')"),
             "all" => sql.push_str("folder!='trash'"),
             "starred" => sql.push_str("star=1 AND folder!='trash'"),
+            _ if folder.starts_with("thread-") => {
+                let id: i64 = folder["thread-".len()..].parse()?;
+                sql.push_str(crate::conversations::THREAD);
+                params.extend([Int(id), Int(id), Int(id)]);
+            }
             _ => {
                 sql.push_str("folder=?");
                 params.push(Text(folder))
@@ -311,6 +455,23 @@ impl Store {
                 continue;
             }
             let (negative, term) = word.strip_prefix('-').map_or((false, word), |v| (true, v));
+            if let Some(tag) = term
+                .strip_prefix("etiqueta:")
+                .or_else(|| term.strip_prefix("tag:"))
+            {
+                let tag = tag.trim_matches('"');
+                let mask = TAGS
+                    .iter()
+                    .position(|v| v.to_lowercase() == tag)
+                    .map_or(0, |i| 1_i64 << i);
+                sql.push_str(if negative {
+                    " AND (tags & ?)=0"
+                } else {
+                    " AND (tags & ?)!=0"
+                });
+                params.push(Int(mask));
+                continue;
+            }
             let flag = match term {
                 "es:pendiente" | "is:unread" => Some(("seen", false)),
                 "es:leido" | "es:leído" | "is:read" => Some(("seen", true)),
@@ -356,7 +517,16 @@ impl Store {
             sql.push_str(" AND id NOT IN (SELECT rowid FROM search WHERE search MATCH ?)");
             params.push(Text(&negative));
         }
-        sql.push_str(" ORDER BY stamp DESC,id DESC LIMIT ? OFFSET ?");
+        sql.push_str(" ORDER BY ");
+        sql.push_str(match sort {
+            "oldest" => "stamp ASC,id ASC",
+            "sender" => "sender COLLATE NOCASE, stamp DESC,id DESC",
+            "subject" => "subject COLLATE NOCASE, stamp DESC,id DESC",
+            "unread" => "seen, stamp DESC,id DESC",
+            "starred" => "star DESC, stamp DESC,id DESC",
+            _ => "stamp DESC,id DESC",
+        });
+        sql.push_str(" LIMIT ? OFFSET ?");
         params.extend([Int(PAGE + 1), Int(page.saturating_mul(PAGE))]);
         self.0.query(&sql, &params, |r| Item {
             id: r.int(0),
@@ -369,6 +539,8 @@ impl Store {
             read: r.int(7) != 0,
             starred: r.int(8) != 0,
             attached: r.int(9) != 0,
+            tags: r.int(10) as u8,
+            html: r.int(11) != 0,
         })
     }
 
@@ -377,7 +549,15 @@ impl Store {
     }
     // A single atomic import. Stream each record, including mboxrd unescaping,
     // with an upper bound even for a malformed file without newline characters.
-    pub fn import(&self, mut source: impl BufRead) -> Result<Report> {
+    pub fn import(&self, source: impl BufRead) -> Result<Report> {
+        self.import_into(source, "inbox", None)
+    }
+    pub fn import_into(
+        &self,
+        mut source: impl BufRead,
+        folder: &str,
+        flags: Option<(bool, bool)>,
+    ) -> Result<Report> {
         self.0.write(|| {
             let mut report = Report::default();
             let mut raw = Vec::new();
@@ -401,8 +581,12 @@ impl Store {
                 if separator || n == 0 {
                     if !raw.is_empty() {
                         match mail::parse(&raw) {
-                            Ok(m) if !m.expunged => {
-                                if self.insert(&raw, &m, "inbox")?.is_some() {
+                            Ok(mut m) if !m.expunged => {
+                                if let Some((seen, star)) = flags {
+                                    m.read = seen;
+                                    m.starred = star;
+                                }
+                                if self.insert(&raw, &m, folder)?.is_some() {
                                     report.added += 1
                                 } else {
                                     report.duplicates += 1

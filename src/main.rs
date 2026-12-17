@@ -21,10 +21,23 @@ fn run() -> Result<()> {
     if demo {
         args.next();
     }
-    let command = args.next();
+    let mut command = args.next();
+    let mut initial = None;
+    if let Some(uri) = command.as_deref()
+        && uri
+            .get(..7)
+            .is_some_and(|s| s.eq_ignore_ascii_case("mailto:"))
+    {
+        initial = Some(rustbird::mailto::parse(uri)?);
+        command = None;
+    }
+    if matches!(command.as_deref(), Some("-V" | "--version")) {
+        println!("Rustbird {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if matches!(command.as_deref(), Some("-h" | "--help")) {
         println!(
-            "Rustbird {}\n\nrustbird [--demo]                 Abrir la interfaz de correo\nrustbird --import ARCHIVO...      Importar EML o mbox\nrustbird --search CONSULTA        Buscar hasta 40 mensajes\nrustbird --show ID                Mostrar el texto de un mensaje\nrustbird --demo --snapshot PNG    Capturar una vista de ejemplo",
+            "Rustbird {}\n\nrustbird [--demo]                 Abrir la interfaz de correo\nrustbird mailto:ana@ejemplo.es   Redactar un mensaje sin enviarlo\nrustbird --import ARCHIVO...      Importar EML o mbox\nrustbird --import-tree DIRECTORIO Importar una copia de perfil o Maildir\nrustbird --search CONSULTA        Buscar hasta 40 mensajes\nrustbird --show ID                Mostrar el texto de un mensaje\nrustbird --demo --snapshot PNG    Capturar una vista de ejemplo",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
@@ -34,11 +47,27 @@ fn run() -> Result<()> {
     } else {
         profile()?
     };
-    let store = Store::open(&path)?;
+    let store = if !demo
+        && matches!(
+            command.as_deref(),
+            Some("--import" | "--import-tree" | "--search" | "--show")
+        ) {
+        let profiles = rustbird::profiles::Profiles::open(&path)?;
+        profiles.select(profiles.active()?)?.1
+    } else {
+        Store::open(&path)?
+    };
     if demo {
         store.import(&include_bytes!("../samples/demo.mbox")[..])?;
     }
     match command.as_deref() {
+        Some("--import-tree") => {
+            let file = args.next().ok_or("Indica una carpeta de correo")?;
+            println!(
+                "{}",
+                rustbird::migration::import_tree(&store, file.as_ref())?
+            );
+        }
         Some("--import") => {
             if args.peek().is_none() {
                 return Err("Indica un archivo EML o mbox".into());
@@ -89,7 +118,7 @@ fn run() -> Result<()> {
                         .into(),
                 );
             }
-            desktop::run(store, path, demo, screenshot)?;
+            desktop::run(store, path, demo, screenshot, initial)?;
         }
         _ => return Err("Comando desconocido. Consulta rustbird --help".into()),
     }

@@ -277,12 +277,13 @@ dependencies = [
 
 [[package]]
 name = "rustbird"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "blake3",
  "cc",
  "encoding_rs",
+ "libc",
  "rustls",
  "rustls-native-certs",
  "serde_json",

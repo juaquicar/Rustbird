@@ -134,3 +134,69 @@ fn search_phrases_negation_and_alternatives() {
     assert_eq!(count("con:adjunto -asunto:costa"), 0);
     assert_eq!(count("texto:\"libro que elegimos\""), 1);
 }
+
+#[test]
+fn folders_preserve_flags_and_bulk_moves_are_atomic() {
+    let db = db();
+    let a = db.ensure_folder("Personal/Notas").unwrap();
+    let b = db.ensure_folder("Pruebas").unwrap();
+    assert_eq!(db.ensure_folder("Personal/Notas").unwrap(), a);
+    assert!(db.ensure_folder("../datos").is_err());
+    let raw = b"Subject: Dos buzones\n\nMensaje";
+    db.receive(raw, true, false).unwrap();
+    assert!(db.receive_into(raw, false, true, &a).unwrap());
+    assert!(!db.receive_into(raw, false, true, &a).unwrap());
+    let row = &db.list(&a, "", 0).unwrap()[0];
+    assert!(row.starred && !row.read);
+    assert!(db.move_messages(&[row.id, 9999], &b).is_err());
+    assert!(db.list(&b, "", 0).unwrap().is_empty());
+    db.move_messages(&[row.id], &b).unwrap();
+    db.bulk(&[row.id], "read").unwrap();
+    assert!(db.list(&b, "", 0).unwrap()[0].read);
+    assert_eq!(db.list("all", "", 0).unwrap().len(), 2);
+}
+
+#[test]
+fn threads_cross_folders_handle_missing_parents_and_cycles() {
+    let db = db();
+    let add = |mid: &str, parent: &str, folder: &str| {
+        db.save(
+            format!("Subject: Re: Same\nMessage-ID: <{mid}>\nIn-Reply-To: <{parent}>\n\n{mid}")
+                .as_bytes(),
+            folder,
+            None,
+        )
+        .unwrap()
+    };
+    let first = add("child1@x", "missing@x", "inbox");
+    add("child2@x", "missing@x", "sent");
+    add("reply@x", "child2@x", "archive");
+    add("stranger@x", "", "inbox");
+    let thread = format!("thread-{first}");
+    assert_eq!(db.list(&thread, "", 0).unwrap().len(), 3);
+    add("missing@x", "reply@x", "inbox");
+    assert_eq!(db.list(&thread, "", 0).unwrap().len(), 4);
+    db.action(first, "trash").unwrap();
+    assert_eq!(db.list(&thread, "", 0).unwrap().len(), 3);
+    let id = db.save(b"Subject: Same\n\nmail", "inbox", None).unwrap();
+    assert_eq!(db.list(&format!("thread-{id}"), "", 0).unwrap().len(), 1);
+}
+
+#[test]
+fn tags_filter_combine_and_rollback_on_error() {
+    let db = db();
+    db.import(DEMO).unwrap();
+    db.set_tag(&[1, 2], 1, true).unwrap();
+    db.set_tag(&[1], 3, true).unwrap();
+    assert!(db.set_tag(&[1, 9999], 1, false).is_err());
+    assert_eq!(db.list("all", "etiqueta:trabajo", 0).unwrap().len(), 2);
+    assert_eq!(
+        db.list("all", "etiqueta:trabajo -etiqueta:\"por hacer\"", 0)
+            .unwrap()[0]
+            .id,
+        2
+    );
+    db.set_tag(&[1], 1, false).unwrap();
+    assert_eq!(db.list("all", "tag:\"por hacer\"", 0).unwrap()[0].tags, 8);
+    assert!(db.set_tag(&[2], 5, true).is_err());
+}

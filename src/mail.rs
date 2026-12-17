@@ -1,4 +1,4 @@
-//! Incoming mail is decoded by the MIME library of Evolution. No HTML renderer.
+//! Evolution's MIME library decodes incoming mail. HTML remains untrusted source.
 mod camel;
 use crate::{MAX_MESSAGE, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -17,6 +17,7 @@ pub struct Mail {
     pub bcc: String,
     pub subject: String,
     pub body: String,
+    pub html: Option<String>,
     pub message_id: String,
     pub reply_to: String,
     pub parent: String,
@@ -27,7 +28,19 @@ pub struct Mail {
     pub files: Vec<Attachment>,
 }
 
+#[derive(Debug)]
+pub struct ParseError(String);
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for ParseError {}
+
 pub fn parse(input: &[u8]) -> Result<Mail> {
+    parse_inner(input).map_err(|e| ParseError(e.to_string()).into())
+}
+fn parse_inner(input: &[u8]) -> Result<Mail> {
     if input.len() > MAX_MESSAGE {
         return Err("Mensaje superior a 32 MiB".into());
     }
@@ -81,7 +94,35 @@ pub fn recipients(s: &str) -> Result<Vec<&str>> {
     Ok(list)
 }
 
-fn encoded(s: &str) -> String {
+/// Keep public To/Cc roles. Reply-To takes the sender's place when present.
+pub fn reply_all(original: &Mail, own: &str) -> Result<(String, String)> {
+    let target = if original.reply_to.trim().is_empty() {
+        &original.sender
+    } else {
+        &original.reply_to
+    };
+    let mut seen = std::collections::HashSet::from([address(own).to_ascii_lowercase()]);
+    let mut unique = |addr: &String| seen.insert(addr.to_ascii_lowercase());
+    let mut to = camel::addresses(target)?;
+    to.extend(camel::addresses(&original.to)?);
+    to.retain(&mut unique);
+    let mut cc = camel::addresses(&original.cc)?;
+    cc.retain(unique);
+    if to.is_empty() {
+        if cc.is_empty() {
+            return Err("No hay otros destinatarios válidos".into());
+        }
+        to.push(cc.remove(0));
+    }
+    let count = to.len() + cc.len();
+    let (to, cc) = (to.join(", "), cc.join(", "));
+    if count > 100 || to.len() > 4000 || cc.len() > 4000 {
+        return Err("Demasiados destinatarios para responder a todos".into());
+    }
+    Ok((to, cc))
+}
+
+pub(crate) fn encoded(s: &str) -> String {
     let mut result = String::new();
     let mut rest = s;
     while !rest.is_empty() {
@@ -99,6 +140,14 @@ fn block(out: &mut String, data: &[u8]) {
         STANDARD.encode_string(chunk, out);
         out.push_str("\r\n")
     }
+}
+
+pub(crate) fn text_part(out: &mut String, subtype: &str, body: &str) {
+    out.push_str(&format!(
+        "Content-Type: text/{subtype}; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+    ));
+    let text = body.replace("\r\n", "\n").replace('\n', "\r\n");
+    block(out, text.as_bytes());
 }
 
 fn fold_list(s: &str) -> String {
@@ -162,6 +211,7 @@ pub fn compose(m: &Mail) -> Result<Vec<u8>> {
     }
     if m.body
         .len()
+        .saturating_add(m.html.as_ref().map_or(0, String::len))
         .saturating_add(m.files.iter().map(|f| f.data.len()).sum::<usize>())
         > MAX_MESSAGE * 3 / 4
     {
@@ -195,11 +245,25 @@ pub fn compose(m: &Mail) -> Result<Vec<u8>> {
             "Content-Type: multipart/mixed; boundary=\"{token}\"\r\n\r\n--{token}\r\n"
         ));
     }
-    out.push_str(
-        "Content-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n",
-    );
-    let text = m.body.replace("\r\n", "\n").replace('\n', "\r\n");
-    block(&mut out, text.as_bytes());
+    if let Some(html) = &m.html {
+        let boundary = format!("alt-{token}");
+        out.push_str(&format!(
+            "Content-Type: multipart/alternative; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\n"
+        ));
+        let fallback;
+        let plain = if m.body.is_empty() {
+            fallback = camel::html_text(html.as_bytes());
+            &fallback
+        } else {
+            &m.body
+        };
+        text_part(&mut out, "plain", plain);
+        out.push_str(&format!("\r\n--{boundary}\r\n"));
+        text_part(&mut out, "html", html);
+        out.push_str(&format!("\r\n--{boundary}--\r\n"));
+    } else {
+        text_part(&mut out, "plain", &m.body);
+    }
     for file in &m.files {
         let name = encoded(&file.name);
         out.push_str(&format!("\r\n--{token}\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment;\r\n filename=\"{name}\"\r\nContent-Transfer-Encoding: base64\r\n\r\n"));
@@ -279,9 +343,117 @@ mod tests {
         );
     }
     #[test]
-    fn html_is_text() {
+    fn html_only_has_searchable_text() {
         let m=parse(b"Subject: HTML\r\nContent-Type: text/html\r\n\r\n<p>Hello &amp; goodbye</p><img src='http://example.org'>").unwrap();
         assert!(m.body.contains("Hello & goodbye"), "{m:?}");
         assert!(!m.body.contains("example.org"));
+        assert!(m.html.unwrap().starts_with("<p>Hello &amp;"));
+    }
+
+    #[test]
+    fn alternative_keeps_both_parts_with_or_without_attachments() {
+        let mut m = Mail {
+            sender: "uno@example.org".into(),
+            to: "dos@example.org".into(),
+            cc: "tres@example.org".into(),
+            bcc: "oculto@example.org".into(),
+            subject: "Reunión".into(),
+            body: "Texto plano\npara buscar".into(),
+            html: Some("<p>Mensaje <b>con formato</b></p>\n<p>¡Hola!</p>".into()),
+            ..Mail::default()
+        };
+        for attached in [false, true] {
+            if attached {
+                m.files.push(Attachment {
+                    name: "test.html".into(),
+                    data: b"<i>adjunto</i>".to_vec(),
+                });
+            }
+            let out = Outgoing::new(&m).unwrap();
+            let wire = std::str::from_utf8(out.wire()).unwrap();
+            assert_eq!(wire.contains("multipart/mixed"), attached);
+            assert!(wire.contains("multipart/alternative"));
+            assert!(!wire.contains("oculto@example.org"));
+            let local = parse(out.local()).unwrap();
+            assert_eq!(local.bcc, m.bcc);
+            let read = parse(out.wire()).unwrap();
+            assert_eq!(read.subject, m.subject);
+            assert_eq!(read.cc, m.cc);
+            assert_eq!(read.body, m.body);
+            assert_eq!(read.html, m.html);
+            assert_eq!(read.files.len(), m.files.len());
+            if attached {
+                assert_eq!(read.files[0].data, m.files[0].data);
+            }
+        }
+    }
+
+    #[test]
+    fn html_draft_gets_a_plain_alternative() {
+        let m = Mail {
+            html: Some("<p>Prueba <strong>HTML</strong></p>".into()),
+            ..Mail::default()
+        };
+        let read = parse(&compose(&m).unwrap()).unwrap();
+        assert!(read.body.contains("Prueba HTML"));
+        assert_eq!(read.html, m.html);
+    }
+
+    #[test]
+    fn reply_all_uses_public_addresses_and_respects_reply_to() {
+        let m = Mail {
+            sender: "Autor <autor@example.org>".into(),
+            reply_to: "\"García, Ana\" <Ana@example.org>, Grupo: uno@example.org, dos@example.org;"
+                .into(),
+            to: "\"Pérez, Luis\" <luis@example.org>, Yo <YO@example.org>, ana@example.org".into(),
+            cc: "LUIS@example.org, inválido, tres@example.org, uno@example.org".into(),
+            bcc: "oculto@example.org".into(),
+            ..Mail::default()
+        };
+        let (to, cc) = reply_all(&m, "yo@example.org").unwrap();
+        assert_eq!(
+            to,
+            "Ana@example.org, uno@example.org, dos@example.org, luis@example.org"
+        );
+        assert_eq!(cc, "tres@example.org");
+    }
+
+    #[test]
+    fn reply_all_omits_self_and_rejects_bad_headers() {
+        let mut m = Mail {
+            sender: "Yo <yo@example.org>".into(),
+            to: "Yo <YO@example.org>".into(),
+            bcc: "oculto@example.org".into(),
+            ..Mail::default()
+        };
+        assert!(reply_all(&m, "yo@example.org").is_err());
+        m.cc = "a@example.org, b@example.org".into();
+        assert_eq!(
+            reply_all(&m, "yo@example.org").unwrap(),
+            ("a@example.org".into(), "b@example.org".into())
+        );
+        m.to = "otro@example.org\r\nBcc: oculto@example.org".into();
+        assert!(reply_all(&m, "yo@example.org").is_err());
+    }
+
+    #[test]
+    fn parent_falls_back_to_last_reference() {
+        let refs =
+            "References: <first@example.org> <second@example.org>\r\n\t<last@example.org>\r\n";
+        let reply = parse(format!("{refs}\r\nHola").as_bytes()).unwrap();
+        assert_eq!(reply.parent, "last@example.org");
+        let reply =
+            parse(format!("{refs}In-Reply-To: <direct@example.org>\r\n\r\nHola").as_bytes())
+                .unwrap();
+        assert_eq!(reply.parent, "direct@example.org");
+    }
+
+    #[test]
+    fn encoded_display_names_cannot_add_recipients() {
+        let m = parse(b"From: =?UTF-8?Q?otro=40example.org=2C_Ana?= <ana@example.org>\r\nTo: yo@example.org\r\n\r\nHola").unwrap();
+        assert_eq!(
+            reply_all(&m, "yo@example.org").unwrap().0,
+            "ana@example.org"
+        );
     }
 }

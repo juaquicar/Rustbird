@@ -15,11 +15,78 @@ static QPushButton *button(QWidget *w, QString label) {
 static Obj event() {
     return call("event", {{"poll", true}});
 }
+#include "contacts.inc"
+#include "agenda.inc"
+#include "rich.inc"
+#include "rules.inc"
+#include "saved.inc"
+#include "feeds.inc"
+static QPushButton *control(QWidget *w, QString name) {
+    for (auto b : w->findChildren<QPushButton *>())
+        if (b->accessibleName() == name)
+            return b;
+    qFatal("Missing control");
+}
+static void testReading(QWidget *w) {
+    auto split = w->findChild<QSplitter *>();
+    assert(split->orientation() == Qt::Horizontal);
+    control(w, "Disposición del lector")->click();
+    assert(split->orientation() == Qt::Vertical);
+    control(w, "Aumentar tamaño (Ctrl++)")->click();
+    assert(button(w, "110%"));
+    control(w, "Restablecer tamaño (Ctrl+0)")->click();
+    assert(button(w, "100%"));
+    Obj data{{"key", "inbox"},
+             {"rows", QJsonArray{Obj{{"id", 1}}, Obj{{"id", 2}}}},
+             {"selected", 1},
+             {"folders", QJsonArray{QJsonArray{"local-team", "Trabajo/Equipo"}}}};
+    call("list", data);
+    auto list = w->findChild<QListWidget *>();
+    list->selectAll();
+    auto menu = control(w, "Mover a carpeta")->menu();
+    menu->actions().last()->trigger();
+    auto bulk = event();
+    assert(bulk["target"] == "local-team" && bulk["ids"].toArray().size() == 2);
+    auto tree = w->findChild<QTreeWidget *>("folders");
+    auto team = tree->topLevelItem(0)->child(0);
+    for (int i = 0; i < 2; ++i) {
+        tree->setCurrentItem(team);
+        assert(event()["key"] == "local-team");
+        data["key"] = "local-team";
+        call("list", data);
+        data["key"] = "inbox";
+        call("list", data);
+    }
+    QTimer::singleShot(0, [] {
+        auto dlg = QApplication::activeModalWidget();
+        dlg->findChild<QLineEdit *>()->setText("Trabajo");
+        qobject_cast<QDialog *>(dlg)->accept();
+    });
+    assert(call("new-folder")["name"] == "Trabajo");
+    QTimer::singleShot(0, [] {
+        auto dlg = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+        dlg->button(QMessageBox::Cancel)->click();
+    });
+    assert(!call("flags", {{"push", true}})["confirmed"].toBool());
+    auto more = control(w, "Más acciones del mensaje")->menu();
+    for (auto action : more->actions()) {
+        if (action->text() == "Ver conversación") {
+            action->trigger();
+            assert(event()["cmd"] == "thread");
+        }
+        if (action->menu() && action->text() == "Etiquetas") {
+            action->menu()->actions().first()->trigger();
+            auto tag = event();
+            assert(tag["operation"] == "tag" && tag["enabled"].toBool());
+        }
+    }
+}
 int main() {
     QFile css("ui/style.qss"), svg("ui/rustbird.svg");
     assert(css.open(QIODevice::ReadOnly) && svg.open(QIODevice::ReadOnly));
     call("init",
          {{"folders", QJsonArray{QJsonArray{"inbox", "Recibidos"}, QJsonArray{"sent", "Enviados"}}},
+          {"tags", QJsonArray{"Importante", "Trabajo"}},
           {"style", QString::fromUtf8(css.readAll())},
           {"logo", QString::fromUtf8(svg.readAll())}});
     call("list",
@@ -44,7 +111,7 @@ int main() {
     QTimer::singleShot(0, [] {
         auto dlg = QApplication::activeModalWidget();
         assert(dlg);
-        dlg->findChild<QPlainTextEdit *>()->setPlainText("Hola España");
+        dlg->findChild<QTextEdit *>("messageText")->setPlainText("Hola España");
         assert(!button(dlg, "Enviar")->isEnabled());
         button(dlg, "Guardar borrador")->click();
     });
@@ -54,12 +121,54 @@ int main() {
     QTimer::singleShot(0, [] {
         auto dlg = QApplication::activeModalWidget();
         assert(dlg);
+        dlg->findChild<QCheckBox *>()->click();
         for (auto field : dlg->findChildren<QLineEdit *>())
             if (field->echoMode() == QLineEdit::Password)
                 field->setText("test");
         button(dlg, "Guardar cuenta")->click();
     });
-    assert(call("settings", {{"email", "uno@example.org"}})["password"] == "test");
+    auto settings = call("settings", {{"email", "uno@example.org"}});
+    assert(settings["password"] == "test" && settings["oauth"].toBool());
+    testContacts();
+    testAgenda();
+    testRich();
+    testRules();
+    testSaved();
+    testFeeds();
+    QTimer::singleShot(
+        0, [] { button(QApplication::activeModalWidget(), "Guardar en Salida")->click(); });
+    auto later =
+        call("compose", {{"to", "uno@example.org"}, {"body", "solo local"}, {"send", true}});
+    assert(later["queue"] == true && later["send"] == false);
+    QTimer::singleShot(0, [] { button(QApplication::activeModalWidget(), "Cancelar")->click(); });
+    assert(call("resolve").isEmpty());
+    QTimer::singleShot(
+        0, [] { button(QApplication::activeModalWidget(), "Volver a Borradores")->click(); });
+    assert(call("resolve")["accepted"] == false);
+    testReading(w);
+    QTimer::singleShot(0, [] {
+        auto dlg = QApplication::activeModalWidget();
+        auto boxes = dlg->findChildren<QComboBox *>();
+        assert(boxes.size() == 2);
+        for (auto combo : boxes)
+            combo->setCurrentIndex(1);
+        auto alerts = dlg->findChild<QCheckBox *>();
+        assert(alerts->isEnabled());
+        alerts->click();
+        button(dlg, "Guardar opciones")->click();
+    });
+    Obj delivery =
+        call("delivery", {{"folders", QJsonArray{QJsonArray{"local-imap-1", "IMAP/Enviados"}}}});
+    assert(delivery["minutes"] == 5 && delivery["alerts"] == true &&
+           delivery["sent"] == "local-imap-1");
+    QTimer::singleShot(0, [] {
+        auto dlg = QApplication::activeModalWidget();
+        auto pass = dlg->findChild<QLineEdit *>();
+        assert(pass->echoMode() == QLineEdit::Password);
+        pass->setText("example-password");
+        button(dlg, "Volver al mensaje")->click();
+    });
+    assert(call("auth")["password"] == "example-password");
     w->close();
     assert(event()["cmd"] == "close");
     call("quit");

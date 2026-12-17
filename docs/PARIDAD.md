@@ -1,40 +1,64 @@
-# Seguimiento de funciones
+# Estado de compatibilidad de Rustbird 0.2.0
 
-La referencia de producto es la [tabla de funciones de Betterbird](https://www.betterbird.eu/#featuretable)
-y el [repositorio de parches sobre Thunderbird](https://github.com/Betterbird/thunderbird-patches).
-Esta matriz resume las diferencias conocidas. No constituye una auditoría de cada parche.
+El objetivo es cubrir los flujos de trabajo de Thunderbird y Betterbird en
+Ubuntu. Las referencias son la [tabla de funciones de Betterbird](https://www.betterbird.eu/#featuretable),
+el [repositorio de parches](https://github.com/Betterbird/thunderbird-patches)
+y la [ventana principal de Thunderbird](https://support.mozilla.org/en-US/kb/getting-started-thunderbird-main-window-supernova).
+La aplicación se ha escrito de forma independiente. La tabla resume diferencias
+conocidas, sin asignar un porcentaje de paridad ni asumir que cada parche ha
+sido revisado.
 
-| Área | Rustbird 0.1.0 | Trabajo pendiente |
+| Área | Funciones disponibles | Trabajo pendiente |
 | --- | --- | --- |
-| Perfil y migración | EML, mbox básico y mboxrd. Conserva marcas de lectura y estrellas de X-Mozilla-Status | Maildir, jerarquía completa de carpetas, etiquetas, preferencias, identidades y reglas |
-| Presentación | Lista multilínea, tres paneles, separador ajustable, adjuntos superiores, no leídos | Conversaciones editables e invertidas, pestañas verticales, varios diseños, orden secundario |
-| Búsqueda | Índice FTS5, prefijos, frases, combinación de campos, exclusiones y alternativas, tolerancia a tildes | Expresiones regulares, grupos anidados, búsquedas guardadas y reglas automáticas |
-| Correo entrante | Una cuenta IMAP con descarga incremental manual y de solo lectura | Varias cuentas, sincronización bidireccional, IDLE, POP3 y Movemail |
-| Redacción | Texto, adjuntos, Para, Cc, Cco, borradores, respuesta y reenvío | Editor HTML, responder a todos, firmas, diccionarios, plantillas, edición de cabeceras |
-| Envío | SMTP sobre TLS implícito, confirmación y copia local | STARTTLS, OAuth2, cola persistente con estados de entrega, copia remota en Enviados |
-| Contenido | MIME mediante libcamel y conversión de HTML a texto | HTML aislado, selección manual de codificación, impresión, visualización avanzada de adjuntos |
-| Criptografía de mensajes | Pendiente | OpenPGP, S/MIME, gestión de claves y búsqueda cifrada |
-| Organización personal | Pendiente | Libreta de direcciones, CardDAV, calendario, CalDAV, tareas e invitaciones |
-| Integración | Paquete Debian, icono, lanzador, atajos y terminal | Notificaciones, bandeja de Ubuntu, mailto, RSS, NNTP, chat y extensiones |
+| Perfiles | Buzones separados, cambio de cuenta, reapertura de la activa, copia previa del perfil 0.1.0 | Identidades múltiples, cambio de dirección, buzones unificados y asistente automático |
+| Migración | Copias de Mail e ImapMail, mbox, .sbd, EML, Maildir, marcas de lectura y destacado | Preferencias, identidades, etiquetas, filtros y otros datos del perfil |
+| Presentación | Tarjetas verticales y filas clásicas, tres paneles, zoom, escala de pantalla, atajos, ordenación, selección múltiple | Pestañas, temas, disposición ancha, diseño personalizable, orden secundario |
+| Conversaciones | Vista entre carpetas por Message-ID, In-Reply-To y último References | Hilos editables, invertidos y plegables en la lista, indicadores de profundidad |
+| Búsqueda | FTS5, prefijos, frases, campos, exclusiones, alternativas, etiquetas y consultas guardadas | Expresiones regulares, grupos anidados, consultas entre cuentas, índice de adjuntos |
+| Reglas | Entrada local por orden de prioridad con coincidencia literal, mover, leer y destacar | Condiciones compuestas, ejecución sobre históricos y salientes, antispam adaptativo |
+| IMAP | TLS o STARTTLS, LIST, selección de carpeta, descarga incremental, UIDVALIDITY, lectura y envío explícito de marcas, copia opcional en Enviados | IDLE, convergencia automática de marcas, altas y bajas de carpetas, movimientos y eliminaciones remotas, conflictos |
+| POP3 | TLS o STLS, descarga por UIDL y conservación del original | Políticas de borrado y retención, servidores sin UIDL |
+| Autenticación | Contraseña o token XOAUTH2 aportado manualmente durante la sesión | Autorización en navegador, renovación de tokens, almacén de credenciales del sistema y pruebas en proveedores externos |
+| Redacción | Texto, formato básico, listas, firma, adjuntos, Para, Cc, Cco, contactos, borrador, responder a todos y reenviar | Plantillas, diccionarios, autoguardado periódico, edición avanzada de cabeceras e imágenes |
+| Envío | SMTP con TLS o STARTTLS, confirmación, Salida manual, recuperación de intentos interrumpidos y copia local | Envío programado, procesamiento por lotes y gestión de acuses |
+| Lectura | MIME, texto, HTML pasivo bajo petición, impresión de texto, guardar adjuntos o EML | Formato HTML avanzado, imágenes incrustadas, codificación manual y previsualización de adjuntos |
+| Privacidad | TLS verificado, credenciales de sesión, bloqueo de recursos en el visor | Cifrado en reposo, OpenPGP, S/MIME, gestión de certificados y claves |
+| Contactos | Libreta local, vCard, alta desde el lector y autocompletado | CardDAV, LDAP, listas de distribución y más propiedades de contacto |
+| Agenda | Calendario mensual, eventos y tareas locales, importación y exportación ICS de entradas individuales | CalDAV, recurrencias, avisos, disponibilidad e invitaciones |
+| Fuentes | Suscripciones RSS y Atom por HTTPS, descarga manual y búsqueda local | Actualización periódica, importación y exportación OPML y detección de fuentes |
+| Ubuntu | Paquete Debian, instalación por usuario, menú, mailto, impresión, revisión periódica y avisos opcionales | Bandeja del sistema, integración completa con el escritorio y accesibilidad verificada con lector de pantalla |
+| Otros servicios | Sin implementar | NNTP, chat, Movemail, Exchange y compatibilidad con extensiones de Thunderbird |
 
-## Qué se ha probado
+## Verificación realizada
 
-* **Pruebas Rust** cubren importación, deduplicación, búsqueda, lectura,
-  MIME, Cco, paginación, transacciones y diálogos de protocolo con datos simulados.
-* **Prueba Qt** usa controles reales de la interfaz sin servidor gráfico para
-  recorrer selección, filtros, carpetas, redacción y cuenta.
-* **Prueba de carga** genera correo en un perfil temporal. Mide tiempo,
-  RSS máximo y ocupación. No incluye ficheros pesados, latencia de red ni un
-  escritorio interactivo.
+* **Rust** cuenta con 84 pruebas en esta revisión. Cubren MIME, Cco, vCard,
+  agenda, importación de perfiles, deduplicación, búsqueda, reglas, etiquetas,
+  conversaciones, cuentas, Salida y protocolos. Se prueban ciclos entre
+  mensajes, cambios de UIDVALIDITY, errores de certificado y cortes de red.
+* **Red local** usa servidores de laboratorio, sockets TCP y certificados
+  efímeros para probar los tres protocolos de correo. La batería también
+  incluye respuestas de protocolo controladas. No se usaron cuentas reales.
+* **Escritorio** ejecuta los controles y diálogos Qt sin pantalla. Incluye
+  selección, carpetas, zoom, diseño, edición HTML, bloqueo de recursos,
+  opciones de correo, cancelación de cambios, búsquedas, contactos, agenda,
+  tareas y fuentes. La prueba no imprime en una impresora física.
+* **Actualización** importa siete mensajes con el paquete anterior y compara
+  las tablas, las marcas, los adjuntos, la copia privada y el índice tras
+  abrir la base con el ejecutable nuevo. Repetir la importación no añade copias.
+* **Carga** mide tiempo y memoria con 10.000 mensajes sintéticos. Los números
+  y el procedimiento figuran en la [guía del proyecto](../README.md).
 
-## Antes de migrar una cuenta habitual
+## Criterios para ampliar la validación
 
-1. Probar envío y recepción en cuentas de laboratorio, incluidos fallos de
-   certificado, reconexión, mensajes grandes y desconexión después de SMTP DATA.
-2. Contrastar el recuento, las cabeceras, el contenido y los adjuntos de copias
-   de buzones reales. Mantener el original intacto mientras se valida la migración.
-3. Ampliar las pruebas con carpetas, etiquetas, varias cuentas y proveedores
-   OAuth2. Verificar los resultados al reanudar después de cerrar la aplicación.
-4. Comparar con Betterbird bajo el mismo escritorio, caché y conjunto de
-   mensajes. Medir arranque, memoria en reposo, búsquedas, uso de disco y red
-   antes de afirmar una ventaja de rendimiento.
+1. Contrastar importaciones con copias de buzones grandes de varios proveedores,
+   incluyendo MIME malformado, archivos parciales y adjuntos pesados. Verificar
+   recuentos, cabeceras y bytes antes de retirar un cliente anterior.
+2. Probar cuentas de laboratorio en proveedores reales con autorización explícita.
+   Verificar la entrega en destino, ausencia de Cco, copias en Enviados,
+   reconexión, cuotas, carpetas internacionales y errores de renovación.
+3. Probar las operaciones de dos clientes concurrentes con el mismo servidor y
+   resolver conflictos sin propagar borrados inesperados.
+4. Vincular cada función y cada parche relevante de una versión concreta de
+   referencia a una prueba repetible y documentar las diferencias restantes.
+5. Medir ambos clientes bajo el mismo escritorio, caché y conjunto de mensajes,
+   con arranque en frío, memoria en reposo, búsquedas y actividad de red.

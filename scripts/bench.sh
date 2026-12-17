@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 cargo build --release --locked
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-export XDG_DATA_HOME="$tmp" QT_QPA_PLATFORM=offscreen
+export XDG_DATA_HOME="$tmp" XDG_CONFIG_HOME="$tmp" QT_QPA_PLATFORM=offscreen
 python3 - "$tmp/input.mbox" <<'PY'
 import sys
 with open(sys.argv[1], 'w', encoding='utf-8') as f:

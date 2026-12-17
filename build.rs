@@ -1,8 +1,15 @@
 use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=ui/desktop.cpp");
+    println!("cargo:rerun-if-changed=ui/contacts.inc");
+    println!("cargo:rerun-if-changed=ui/agenda.inc");
+    println!("cargo:rerun-if-changed=ui/rich.inc");
+    println!("cargo:rerun-if-changed=ui/rules.inc");
+    println!("cargo:rerun-if-changed=ui/preferences.inc");
+    println!("cargo:rerun-if-changed=ui/saved.inc");
+    println!("cargo:rerun-if-changed=ui/feeds.inc");
     let flags = Command::new("pkg-config")
-        .args(["--cflags", "Qt5Widgets"])
+        .args(["--cflags", "Qt5PrintSupport", "Qt5Network", "Qt5DBus"])
         .output()
         .expect("Instala pkg-config");
     assert!(
@@ -19,7 +26,14 @@ fn main() {
         build.flag(flag);
     }
     build.compile("desktop");
-    for lib in ["Qt5Widgets", "Qt5Gui", "Qt5Core"] {
+    for lib in [
+        "Qt5Network",
+        "Qt5DBus",
+        "Qt5PrintSupport",
+        "Qt5Widgets",
+        "Qt5Gui",
+        "Qt5Core",
+    ] {
         println!("cargo:rustc-link-lib={lib}");
     }
 }

@@ -5,13 +5,9 @@ GenericName=Mail Client
 GenericName[es]=Cliente de correo
 Comment=Read and manage local and IMAP mail
 Comment[es]=Lee y organiza correo local e IMAP
-Exec=rustbird
+Exec=rustbird %u
 Icon=rustbird
 Terminal=false
 Categories=Network;Email;
-Actions=Demo;
-
-[Desktop Action Demo]
-Name=Try the offline demo
-Name[es]=Abrir la demostración local
-Exec=rustbird --demo
+MimeType=x-scheme-handler/mailto;
+StartupWMClass=rustbird
