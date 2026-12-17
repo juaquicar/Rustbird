@@ -60,3 +60,63 @@ fn eml_preserves_bytes() {
     assert_eq!(db.get(1).unwrap().subject, "Café");
     assert!(db.get(1).unwrap().body.starts_with("Olé"));
 }
+
+#[test]
+fn preview_reads_indexed_body_and_attachment_metadata() {
+    let db = db();
+    db.import(DEMO).unwrap();
+    let item = &db.list("inbox", "con:adjunto", 0).unwrap()[0];
+    let (body, files) = db.preview(item).unwrap();
+    assert_eq!(body, db.get(item.id).unwrap().body);
+    assert_eq!(files, ["Itinerario.txt  ·  88 bytes"]);
+}
+
+#[test]
+fn pagination_is_stable_when_dates_match() {
+    let db = db();
+    let mut mbox = String::new();
+    for i in 0..82 {
+        mbox.push_str(&format!(
+            "From - Tue Dec 15 10:00:00 2026\nSubject: page {i}\n\nmail {i}\n"
+        ));
+    }
+    assert_eq!(db.import(mbox.as_bytes()).unwrap().added, 82);
+    let mut ids = Vec::new();
+    for p in 0..3 {
+        ids.extend(
+            db.list("inbox", "page", p)
+                .unwrap()
+                .into_iter()
+                .take(40)
+                .map(|i| i.id),
+        );
+    }
+    assert_eq!(ids, (1..=82).rev().collect::<Vec<_>>());
+}
+
+#[test]
+fn interrupted_file_import_leaves_no_partial_messages() {
+    use std::io::{self, BufReader, Read};
+    struct Broken;
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("I/O"))
+        }
+    }
+    let db = db();
+    assert!(db.import(BufReader::new(DEMO.chain(Broken))).is_err());
+    assert!(db.list("inbox", "", 0).unwrap().is_empty());
+}
+#[test]
+fn draft_without_an_account_is_editable() {
+    use rustbird::mail::{Mail, compose};
+    let db = db();
+    let draft = Mail {
+        body: "borrador sin cuenta".into(),
+        ..Mail::default()
+    };
+    let raw = compose(&draft).unwrap();
+    let id = db.save(&raw, "drafts", None).unwrap();
+    assert_eq!(db.get(id).unwrap().body, draft.body);
+    assert!(db.get(id).unwrap().to.is_empty());
+}

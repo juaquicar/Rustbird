@@ -45,7 +45,7 @@ impl Store {
         db.exec("PRAGMA journal_mode=WAL", &[])?;
         db.exec("PRAGMA foreign_keys=ON", &[])?;
         let version = db.query("PRAGMA user_version", &[], |r| r.int(0))?[0];
-        if version > 1 {
+        if version > 2 {
             return Err("Perfil de una versión posterior".into());
         }
         if version == 0 {
@@ -66,6 +66,24 @@ impl Store {
             ]{ db.exec(sql,&[])?; }
             Ok(())
         })?;
+        }
+        if version < 2 {
+            db.write(|| {
+                db.exec(
+                    "CREATE TABLE attachments(id INTEGER REFERENCES mail ON DELETE CASCADE,
+                         position INTEGER, name TEXT, size INTEGER, PRIMARY KEY(id,position))",
+                    &[],
+                )?;
+                let ids = db.query("SELECT id FROM mail WHERE attached=1", &[], |r| r.int(0))?;
+                for id in ids {
+                    let raw = db.query("SELECT raw FROM source WHERE id=?", &[Int(id)], |r| {
+                        r.bytes(0)
+                    })?;
+                    Self::index_files(&db, id, &mail::parse(&raw[0])?)?;
+                }
+                db.exec("PRAGMA user_version=2", &[])?;
+                Ok(())
+            })?;
         }
         Ok(Self(db))
     }
@@ -119,7 +137,48 @@ impl Store {
                 Text(&m.body),
             ],
         )?;
+        Self::index_files(&self.0, id, m)?;
         Ok(Some(id))
+    }
+    fn index_files(db: &Db, id: i64, m: &Mail) -> Result<()> {
+        for (pos, f) in m.files.iter().enumerate() {
+            db.exec(
+                "INSERT INTO attachments VALUES(?,?,?,?)",
+                &[
+                    Int(id),
+                    Int(pos as i64),
+                    Text(&f.name),
+                    Int(f.data.len() as i64),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+    // Reading the preview never loads the original BLOB or decodes an attachment.
+    pub fn preview(&self, item: &Item) -> Result<(String, Vec<String>)> {
+        let mut body = self
+            .0
+            .query(
+                "SELECT substr(body,1,256001) FROM search WHERE rowid=?",
+                &[Int(item.id)],
+                |r| r.text(0),
+            )?
+            .pop()
+            .ok_or("Mensaje no encontrado")?;
+        if body.len() > 256_000 {
+            body.truncate(body.floor_char_boundary(256_000));
+            body.push_str("\n\n[Vista recortada. Exporta el EML para leer el resto.]");
+        }
+        let files = if item.attached {
+            self.0.query(
+                "SELECT name,size FROM attachments WHERE id=? ORDER BY position",
+                &[Int(item.id)],
+                |r| format!("{}  ·  {} bytes", r.text(0), r.int(1)),
+            )?
+        } else {
+            Vec::new()
+        };
+        Ok((body, files))
     }
     pub fn save(&self, raw: &[u8], folder: &str, replace_draft: Option<i64>) -> Result<i64> {
         let m = mail::parse(raw)?;
