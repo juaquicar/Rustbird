@@ -1,0 +1,26 @@
+[package]
+name = "rustbird"
+version = "0.1.0"
+edition = "2024"
+description = "Cliente de correo nativo para Ubuntu"
+license = "MIT"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+encoding_rs = "0.8"
+blake3 = "1.8"
+time = { version = "0.3", features = ["formatting", "macros"] }
+
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+rustls-native-certs = "0.8"
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1
+panic = "abort"
