@@ -14,6 +14,9 @@ use std::{
 };
 use time::{Date, OffsetDateTime, Time, macros::format_description};
 
+mod ical;
+use ical::{export, import};
+
 type Ui = fn(&str, Value) -> Value;
 const MAX_ICS: u64 = 8 * 1024 * 1024;
 
@@ -25,6 +28,23 @@ fn init(db: &Db) -> Result<()> {
            notes TEXT NOT NULL, done INTEGER NOT NULL, priority INTEGER NOT NULL)",
         &[],
     )?;
+    // Older profiles already have this table. ALTER in place, including when
+    // called from the sync coordinator's existing transaction.
+    let columns = db.query("PRAGMA table_info(rustbird_agenda)", &[], |r| r.text(1))?;
+    for (name, kind) in [
+        ("rrule", "TEXT NOT NULL DEFAULT ''"),
+        ("reminder", "INTEGER NOT NULL DEFAULT -1"),
+        ("alarm_text", "TEXT NOT NULL DEFAULT ''"),
+        ("stamp", "TEXT NOT NULL DEFAULT '19700101T000000Z'"),
+        ("metadata", "TEXT NOT NULL DEFAULT ''"),
+    ] {
+        if !columns.iter().any(|c| c == name) {
+            db.exec(
+                &format!("ALTER TABLE rustbird_agenda ADD COLUMN {name} {kind}"),
+                &[],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -39,27 +59,52 @@ struct Entry {
     notes: String,
     done: bool,
     priority: i64,
+    rrule: String,
+    reminder: Option<i64>,
+    alarm_text: String,
+    stamp: String,
+    metadata: String,
 }
 
+const SELECT_ENTRY: &str = "SELECT uid,task,title,start,finish,location,notes,done,priority,
+                rrule,reminder,alarm_text,stamp,metadata
+         FROM rustbird_agenda";
+fn entry_from_row(r: &crate::sqlite::Row) -> Entry {
+    Entry {
+        uid: r.text(0),
+        task: r.int(1) != 0,
+        title: r.text(2),
+        start: r.text(3),
+        end: r.text(4),
+        location: r.text(5),
+        notes: r.text(6),
+        done: r.int(7) != 0,
+        priority: r.int(8),
+        rrule: r.text(9),
+        reminder: (r.int(10) >= 0).then(|| r.int(10)),
+        alarm_text: r.text(11),
+        stamp: r.text(12),
+        metadata: r.text(13),
+    }
+}
 fn entries(db: &Db) -> Result<Vec<Entry>> {
     db.query(
-        "SELECT uid,task,title,start,finish,location,notes,done,priority
-         FROM rustbird_agenda ORDER BY task, done, start, finish, title",
+        &format!("{SELECT_ENTRY} ORDER BY task, done, start, finish, title"),
         &[],
-        |r| Entry {
-            uid: r.text(0),
-            task: r.int(1) != 0,
-            title: r.text(2),
-            start: r.text(3),
-            end: r.text(4),
-            location: r.text(5),
-            notes: r.text(6),
-            done: r.int(7) != 0,
-            priority: r.int(8),
-        },
+        entry_from_row,
     )
 }
-
+pub(super) fn dav_item(store: &Store, uid: &str) -> Result<Option<String>> {
+    let item = store
+        .connection()
+        .query(
+            &format!("{SELECT_ENTRY} WHERE uid=?"),
+            &[Text(uid)],
+            entry_from_row,
+        )?
+        .pop();
+    item.map(|item| export(&[item])).transpose()
+}
 fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or_default()
 }
@@ -101,6 +146,11 @@ impl Entry {
             notes: text(v, "notes").into(),
             done: v["done"].as_bool().unwrap_or_default(),
             priority: v["priority"].as_i64().unwrap_or_default(),
+            rrule: text(v, "rrule").into(),
+            reminder: v["reminder"].as_i64(),
+            alarm_text: text(v, "alarmText").into(),
+            metadata: text(v, "metadata").into(),
+            ..Self::default()
         }
     }
 
@@ -108,7 +158,8 @@ impl Entry {
         json!({
             "uid":self.uid, "task":self.task, "title":self.title, "start":self.start,
             "end":self.end, "location":self.location, "notes":self.notes,
-            "done":self.done, "priority":self.priority
+            "done":self.done, "priority":self.priority, "rrule":self.rrule,
+            "reminder":self.reminder, "alarmText":self.alarm_text, "metadata":self.metadata
         })
     }
 
@@ -117,6 +168,10 @@ impl Entry {
             || self.title.len() > 4096
             || self.location.len() > 4096
             || self.uid.len() > 4096
+            || self.uid.chars().any(char::is_control)
+            || self.alarm_text.len() > 4096
+            || self.reminder.is_some_and(|m| !(0..=10080).contains(&m))
+            || self.task && (self.reminder.is_some() || !self.rrule.is_empty())
             || self.notes.len() > 65536
             || !(0..=9).contains(&self.priority)
             || (!self.task && (self.start.is_empty() || self.end.is_empty() || self.done))
@@ -133,6 +188,13 @@ impl Entry {
                 return Err("El fin tiene que ser posterior al inicio".into());
             }
         }
+        if !self.rrule.is_empty() {
+            ical::validate_rule(&self.rrule, start)?;
+            if (date(end)? - date(start)?).whole_days() > 366 {
+                return Err("Cada evento de una serie puede durar hasta 366 días".into());
+            }
+        }
+        ical::validate_metadata(&self.metadata)?;
         Ok(())
     }
 
@@ -148,12 +210,17 @@ impl Entry {
                 )?
                 .remove(0);
         }
+        if self.stamp.is_empty() {
+            self.stamp = now_stamp()?;
+        }
         let sql = if editing {
             "UPDATE rustbird_agenda SET title=?, start=?, finish=?, location=?, notes=?,
-             done=?, priority=? WHERE task=? AND uid=?"
+             done=?, priority=?, rrule=?, reminder=?, alarm_text=?, stamp=?, metadata=?
+             WHERE task=? AND uid=?"
         } else {
-            "INSERT INTO rustbird_agenda(title,start,finish,location,notes,done,priority,task,uid)
-             VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(uid) DO NOTHING"
+            "INSERT INTO rustbird_agenda(title,start,finish,location,notes,done,priority,
+              rrule,reminder,alarm_text,stamp,metadata,task,uid)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(uid) DO NOTHING"
         };
         let changed = db.exec(
             sql,
@@ -165,6 +232,11 @@ impl Entry {
                 Text(&self.notes),
                 Int(self.done.into()),
                 Int(self.priority),
+                Text(&self.rrule),
+                Int(self.reminder.unwrap_or(-1)),
+                Text(&self.alarm_text),
+                Text(&self.stamp),
+                Text(&self.metadata),
                 Int(self.task.into()),
                 Text(&self.uid),
             ],
@@ -176,6 +248,55 @@ impl Entry {
     }
 }
 
+fn now_stamp() -> Result<String> {
+    Ok(OffsetDateTime::now_utc().format(format_description!(
+        "[year][month][day]T[hour][minute][second]Z"
+    ))?)
+}
+
+/// The stored DTSTAMP keeps unchanged resources byte-stable between syncs.
+pub fn dav_entries(store: &Store) -> Result<Vec<(String, String)>> {
+    let db = store.connection();
+    init(db)?;
+    entries(db)?
+        .into_iter()
+        .map(|item| {
+            let body = export(std::slice::from_ref(&item))?;
+            Ok((item.uid, body))
+        })
+        .collect()
+}
+
+pub fn dav_uid(body: &str) -> Result<String> {
+    Ok(ical::remote(body)?.uid)
+}
+
+pub fn dav_put(store: &Store, body: &str, expected: Option<&str>) -> Result<String> {
+    let mut entry = ical::remote(body)?;
+    if expected.is_some_and(|uid| uid != entry.uid) {
+        return Err("El UID del elemento CalDAV ha cambiado".into());
+    }
+    let db = store.connection();
+    init(db)?;
+    if !entry.save(db, expected.is_none())? {
+        return Err("El UID de CalDAV ya existe en la agenda".into());
+    }
+    Ok(entry.uid)
+}
+
+pub fn dav_remove(store: &Store, uid: &str) -> Result<()> {
+    let db = store.connection();
+    init(db)?;
+    delete(db, uid)
+}
+
+fn delete(db: &Db, uid: &str) -> Result<()> {
+    if db.exec("DELETE FROM rustbird_agenda WHERE uid=?", &[Text(uid)])? == 0 {
+        return Err("El elemento ya no existe".into());
+    }
+    Ok(())
+}
+
 fn action(db: &Db, request: &Value, ui: Ui) -> Result<Value> {
     let uid = text(request, "uid");
     match text(request, "action") {
@@ -185,15 +306,13 @@ fn action(db: &Db, request: &Value, ui: Ui) -> Result<Value> {
             Ok(json!({"select":item.uid}))
         }
         "delete" => {
-            if db.exec("DELETE FROM rustbird_agenda WHERE uid=?", &[Text(uid)])? == 0 {
-                return Err("El elemento ya no existe".into());
-            }
+            delete(db, uid)?;
             Ok(json!({}))
         }
         "toggle" => {
             if db.exec(
-                "UPDATE rustbird_agenda SET done=1-done WHERE uid=? AND task=1",
-                &[Text(uid)],
+                "UPDATE rustbird_agenda SET done=1-done, stamp=? WHERE uid=? AND task=1",
+                &[Text(&now_stamp()?), Text(uid)],
             )? == 0
             {
                 return Err("No se encontró la tarea".into());
@@ -227,6 +346,20 @@ fn action(db: &Db, request: &Value, ui: Ui) -> Result<Value> {
     }
 }
 
+/// Replace the active profile's reminder schedule. Keep the Qt timer independent
+/// of mailbox polling, including when the calendar or another dialog is open.
+pub fn refresh_reminders(store: &Store, ui: Ui) -> Result<()> {
+    let db = store.connection();
+    init(db)?;
+    let reminders = db.query(
+        "SELECT start,finish,rrule,reminder FROM rustbird_agenda WHERE reminder>=0 AND task=0",
+        &[],
+        |r| json!({"start":r.text(0), "end":r.text(1), "rrule":r.text(2), "reminder":r.int(3)}),
+    )?;
+    ui("agenda", json!({"reminders":reminders}));
+    Ok(())
+}
+
 pub fn run(store: &Store, ui: Ui, tasks: bool) -> Result<()> {
     let db = store.connection();
     init(db)?;
@@ -244,220 +377,15 @@ pub fn run(store: &Store, ui: Ui, tasks: bool) -> Result<()> {
         if text(&request, "action").is_empty() {
             return Ok(());
         }
-        response = action(db, &request, ui).unwrap_or_else(|e| json!({"error":e.to_string()}));
-    }
-}
-
-// iCalendar interchange for standalone VEVENT and VTODO components. Never fetch
-// external attachments or run VALARM actions from imported calendars.
-fn unescape(value: &str) -> String {
-    let mut chars = value.chars();
-    let mut out = String::new();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('N' | 'n') => out.push('\n'),
-                Some(c) => out.push(c),
-                None => out.push(c),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-fn datetime(value: &str, params: &str, ui: Ui) -> Result<String> {
-    date(value)?;
-    for param in params.split(';') {
-        if let Some((name, zone)) = param.split_once('=')
-            && name.eq_ignore_ascii_case("TZID")
-        {
-            if value.len() != 15 {
-                return Err("Zona horaria incompatible".into());
-            }
-            // Qt already has the system's IANA zone database and DST rules.
-            let reply = ui(
-                "agenda",
-                json!({"zone":zone.trim_matches('"'), "local":value}),
-            );
-            let utc = text(&reply, "utc");
-            date(utc)?;
-            return Ok(utc.into());
-        }
-    }
-    Ok(value.into())
-}
-
-fn component(task: bool, lines: &[&str], ui: Ui) -> Result<Entry> {
-    let mut item = Entry {
-        task,
-        ..Entry::default()
-    };
-    for line in lines {
-        let (params, value) = line.split_once(':').ok_or("Propiedad ICS sin valor")?;
-        let key = params
-            .split(';')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_uppercase();
-        match key.as_str() {
-            "UID" => item.uid = unescape(value),
-            "SUMMARY" => item.title = unescape(value).replace(['\r', '\n'], " "),
-            "LOCATION" => item.location = unescape(value).replace(['\r', '\n'], " "),
-            "DESCRIPTION" => item.notes = unescape(value),
-            "PRIORITY" => item.priority = value.parse()?,
-            "DTSTART" => item.start = datetime(value, params, ui)?,
-            "DTEND" if !task => item.end = datetime(value, params, ui)?,
-            "DUE" if task => item.end = datetime(value, params, ui)?,
-            "STATUS" if value.eq_ignore_ascii_case("CANCELLED") => return Err("Cancelado".into()),
-            "STATUS" if task => item.done = value.eq_ignore_ascii_case("COMPLETED"),
-            "DURATION" | "RRULE" | "RECURRENCE-ID" | "RDATE" | "EXDATE" | "EXRULE" => {
-                return Err("Duración o recurrencia no admitida".into());
-            }
-            _ => {}
-        }
-    }
-    if !task && item.end.is_empty() && item.start.len() == 8 {
-        item.end = date(&item.start)?
-            .next_day()
-            .ok_or("Fecha fuera de rango")?
-            .format(format_description!("[year][month][day]"))?;
-    }
-    if item.uid.is_empty() {
-        item.uid = format!(
-            "{}@rustbird.local",
-            blake3::hash(lines.join("\n").as_bytes())
-        );
-    }
-    item.validate()?;
-    Ok(item)
-}
-
-fn import(db: &Db, contents: &str, ui: Ui) -> Result<String> {
-    let unfolded = contents
-        .trim_start_matches('\u{feff}')
-        .replace("\r\n", "\n")
-        .replace("\n ", "")
-        .replace("\n\t", "");
-    let mut stack = Vec::new();
-    let mut fields = Vec::new();
-    let mut items = Vec::new();
-    let mut skipped = 0;
-    for line in unfolded.lines().filter(|l| !l.is_empty()) {
-        let (key, value) = line.split_once(':').ok_or("Línea ICS no válida")?;
-        if key.eq_ignore_ascii_case("BEGIN") {
-            if stack.is_empty() && !value.eq_ignore_ascii_case("VCALENDAR") {
-                return Err("Falta VCALENDAR".into());
-            }
-            stack.push(value);
-        } else if key.eq_ignore_ascii_case("END") {
-            if !stack.pop().is_some_and(|s| s.eq_ignore_ascii_case(value)) {
-                return Err("Componente ICS sin cerrar".into());
-            }
-            if stack.len() == 1 {
-                let task = value.eq_ignore_ascii_case("VTODO");
-                if task || value.eq_ignore_ascii_case("VEVENT") {
-                    match component(task, &fields, ui) {
-                        Ok(item) => items.push(item),
-                        Err(_) => skipped += 1,
-                    }
+        response = action(db, &request, ui)
+            .and_then(|answer| {
+                if matches!(text(&request, "action"), "save" | "delete" | "import") {
+                    refresh_reminders(store, ui)?;
                 }
-                fields.clear();
-            }
-        } else if stack.len() == 2 {
-            fields.push(line);
-        } else if stack.is_empty() {
-            return Err("Contenido fuera del calendario".into());
-        }
+                Ok(answer)
+            })
+            .unwrap_or_else(|e| json!({"error":e.to_string()}));
     }
-    if !stack.is_empty() || items.is_empty() && skipped == 0 {
-        return Err("El archivo ICS está incompleto o no contiene eventos ni tareas".into());
-    }
-    let mut added = 0;
-    db.write(|| {
-        for item in &mut items {
-            added += usize::from(item.save(db, true)?);
-        }
-        Ok(())
-    })?;
-    let duplicates = items.len() - added;
-    Ok(format!(
-        "Nuevos {added} · Duplicados {duplicates} · Omitidos {skipped}"
-    ))
-}
-
-fn line(out: &mut String, name: &str, value: &str) {
-    // Fold at 75 octets, counting the continuation space, keeping UTF-8 intact.
-    let mut length = 0;
-    for c in name.chars().chain([':']).chain(value.chars()) {
-        if length + c.len_utf8() > 75 {
-            out.push_str("\r\n ");
-            length = 1;
-        }
-        out.push(c);
-        length += c.len_utf8();
-    }
-    out.push_str("\r\n");
-}
-
-fn export(items: &[Entry]) -> Result<String> {
-    if items.is_empty() {
-        return Err("La agenda está vacía".into());
-    }
-    let mut out =
-        String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Rustbird//Agenda//ES\r\n");
-    let stamp = OffsetDateTime::now_utc().format(format_description!(
-        "[year][month][day]T[hour][minute][second]Z"
-    ))?;
-    for item in items {
-        let kind = if item.task { "VTODO" } else { "VEVENT" };
-        line(&mut out, "BEGIN", kind);
-        line(&mut out, "DTSTAMP", &stamp);
-        for (name, value) in [
-            ("UID", &item.uid),
-            ("SUMMARY", &item.title),
-            ("LOCATION", &item.location),
-            ("DESCRIPTION", &item.notes),
-        ] {
-            if !value.is_empty() {
-                let value = value
-                    .replace('\\', "\\\\")
-                    .replace(';', "\\;")
-                    .replace(',', "\\,")
-                    .replace("\r\n", "\n")
-                    .replace(['\r', '\n'], "\\n");
-                line(&mut out, name, &value);
-            }
-        }
-        for (name, value) in [
-            ("DTSTART", &item.start),
-            (if item.task { "DUE" } else { "DTEND" }, &item.end),
-        ] {
-            if value.len() == 8 {
-                line(&mut out, &format!("{name};VALUE=DATE"), value);
-            } else if !value.is_empty() {
-                line(&mut out, name, value);
-            }
-        }
-        if item.priority != 0 {
-            line(&mut out, "PRIORITY", &item.priority.to_string());
-        }
-        if item.task {
-            line(
-                &mut out,
-                "STATUS",
-                if item.done {
-                    "COMPLETED"
-                } else {
-                    "NEEDS-ACTION"
-                },
-            );
-        }
-        line(&mut out, "END", kind);
-    }
-    out.push_str("END:VCALENDAR\r\n");
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -567,7 +495,7 @@ mod tests {
         let db = memory()?;
         let data = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nDTSTART;VALUE=DATE:20280229\nSUMMARY:Visita\n\
                     BEGIN:VALARM\nDESCRIPTION:Alarma\nEND:VALARM\nEND:VEVENT\n\
-                    BEGIN:VEVENT\nSUMMARY:Serie\nDTSTART:20270101\nRRULE:FREQ=DAILY\nEND:VEVENT\n";
+                    BEGIN:VEVENT\nSUMMARY:Serie\nDTSTART:20270101\nRRULE:FREQ=DAILY;BYDAY=MO\nEND:VEVENT\n";
         assert!(import(&db, data, no_ui).is_err());
         assert!(entries(&db)?.is_empty());
         let report = import(&db, &format!("{data}END:VCALENDAR"), no_ui)?;
@@ -576,6 +504,185 @@ mod tests {
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].end, "20280301");
         assert!(saved[0].notes.is_empty());
+        Ok(())
+    }
+
+    const SERIES: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:weekly\r\n\
+        DTSTAMP:20280101T150000Z\r\nSUMMARY:Turno\r\nDTSTART:20280227T090000Z\r\n\
+        DTEND:20280227T100000Z\r\nRRULE:FREQ=WEEKLY;INTERVAL=2;COUNT=3\r\n\
+        BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nDESCRIPTION:Asegurar la sala\r\n\
+        END:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+
+    #[test]
+    fn stable_dav_calendar_including_alarm_and_task() -> Result<()> {
+        let store = Store::open(Path::new(":memory:"))?;
+        let db = store.connection();
+        assert_eq!(dav_uid(SERIES)?, "weekly");
+        db.write(|| dav_put(&store, SERIES, None))?;
+        let task = "BEGIN:VCALENDAR\nBEGIN:VTODO\nUID:task\nSUMMARY:Entrega\n\
+                    DUE;VALUE=DATE:20280401\nSTATUS:COMPLETED\nEND:VTODO\nEND:VCALENDAR";
+        db.write(|| dav_put(&store, task, None))?;
+        let first = dav_entries(&store)?;
+        assert_eq!(first.len(), 2);
+        let fresh = Store::open(Path::new(":memory:"))?;
+        assert!(dav_entries(&fresh)?.is_empty());
+        for (uid, body) in &first {
+            assert_eq!(dav_uid(body)?, *uid);
+            assert_eq!(body.matches("BEGIN:VCALENDAR").count(), 1);
+            assert_eq!(
+                body.matches("BEGIN:VEVENT").count() + body.matches("BEGIN:VTODO").count(),
+                1
+            );
+            assert!(import(fresh.connection(), body, no_ui)?.starts_with("Nuevos 1"));
+        }
+        assert_eq!(first, dav_entries(&fresh)?);
+        assert!(first[0].1.contains("DTSTAMP:20280101T150000Z"));
+        assert!(first[0].1.contains("DESCRIPTION:Asegurar la sala"));
+        assert!(first[0].1.contains("TRIGGER:-PT15M"));
+        assert!(first[1].1.contains("STATUS:COMPLETED"));
+        refresh_reminders(&store, |command, request| {
+            assert_eq!(command, "agenda");
+            assert_eq!(
+                request["reminders"],
+                json!([{
+                    "start":"20280227T090000Z", "end":"20280227T100000Z",
+                    "rrule":"FREQ=WEEKLY;INTERVAL=2;COUNT=3", "reminder":15
+                }])
+            );
+            json!({})
+        })?;
+        assert_eq!(first, dav_entries(&store)?);
+        Ok(())
+    }
+
+    #[test]
+    fn dav_respects_uid_type_and_transaction_boundaries() -> Result<()> {
+        let store = Store::open(Path::new(":memory:"))?;
+        let db = store.connection();
+        assert!(dav_put(&store, SERIES, Some("weekly")).is_err());
+        assert_eq!(db.write(|| dav_put(&store, SERIES, None))?, "weekly");
+        let edited = SERIES.replace("Turno", "Reunión\r\nCLASS:PRIVATE\r\nSEQUENCE:2");
+        assert!(dav_put(&store, &edited, None).is_err());
+        assert!(dav_put(&store, &edited, Some("wrong")).is_err());
+        let task =
+            "BEGIN:VCALENDAR\nBEGIN:VTODO\nUID:weekly\nSUMMARY:Fin\nEND:VTODO\nEND:VCALENDAR";
+        assert!(dav_put(&store, task, Some("weekly")).is_err());
+        assert!(
+            db.write(|| {
+                dav_put(&store, &edited, Some("weekly"))?;
+                dav_remove(&store, "absent")
+            })
+            .is_err()
+        );
+        assert_eq!(entries(db)?[0].title, "Turno");
+        db.write(|| dav_put(&store, &edited, Some("weekly")))?;
+        let saved = dav_entries(&store)?;
+        assert!(saved[0].1.contains("SUMMARY:Reunión"));
+        assert!(saved[0].1.contains("CLASS:PRIVATE\r\nSEQUENCE:2"));
+        db.write(|| dav_remove(&store, "weekly"))?;
+        assert!(dav_entries(&store)?.is_empty());
+        assert!(dav_remove(&store, "weekly").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_dav_features_cannot_overwrite_local_entry() -> Result<()> {
+        let store = Store::open(Path::new(":memory:"))?;
+        dav_put(&store, SERIES, None)?;
+        let original = dav_entries(&store)?;
+        for (find, replace) in [
+            ("UID:weekly\r\n", ""),
+            ("UID:weekly", "UID:weekly\r\nUID:other"),
+            (
+                "UID:weekly",
+                "UID:weekly\r\nATTENDEE:mailto:person@example.org",
+            ),
+            (
+                "UID:weekly",
+                "UID:weekly\r\nORGANIZER:mailto:person@example.org",
+            ),
+            ("UID:weekly", "UID:weekly\r\nX-UNKNOWN:detail"),
+            (
+                "BEGIN:VEVENT",
+                "BEGIN:VTIMEZONE\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT",
+            ),
+            (
+                "DTSTART:20280227T090000Z",
+                "DTSTART;TZID=Europe/Madrid:20280227T090000",
+            ),
+            ("COUNT=3", "BYDAY=MO,TU"),
+            ("COUNT=3", "COUNT=0"),
+            ("COUNT=3", "COUNT=3;UNTIL=20280501T090000Z"),
+            ("COUNT=3", "UNTIL=20280501"),
+            ("COUNT=3", "UNTIL=20270227T090000Z"),
+            ("COUNT=3", "COUNT=3;COUNT=4"),
+            ("COUNT=3", "COUNT=3\r\nEXDATE:20280227T090000Z"),
+            ("COUNT=3", "COUNT=3\r\nRECURRENCE-ID:20280227T090000Z"),
+            ("INTERVAL=2", "INTERVAL=0"),
+            ("TRIGGER:-PT15M", "TRIGGER:-P999999999D"),
+            ("ACTION:DISPLAY", "ACTION:EMAIL"),
+            (
+                "END:VEVENT",
+                "END:VEVENT\r\nBEGIN:VTODO\r\nUID:t\r\nSUMMARY:Fin\r\nEND:VTODO",
+            ),
+        ] {
+            let resource = SERIES.replace(find, replace);
+            assert!(dav_uid(&resource).is_err(), "{replace}");
+            assert!(
+                dav_put(&store, &resource, Some("weekly")).is_err(),
+                "{replace}"
+            );
+        }
+        assert!(dav_uid(&SERIES.repeat(2)).is_err());
+        assert_eq!(original, dav_entries(&store)?);
+        Ok(())
+    }
+
+    #[test]
+    fn local_series_validate_and_skip_detached_exceptions() -> Result<()> {
+        let db = memory()?;
+        for freq in ["DAILY", "WEEKLY", "MONTHLY", "YEARLY"] {
+            let rule = format!("FREQ={freq};UNTIL=20281231");
+            let request = json!({"action":"save", "title":freq, "rrule":rule,
+                "start":"20280229", "end":"20280301", "reminder":0});
+            action(&db, &request, no_ui)?;
+        }
+        let output = export(&entries(&db)?)?;
+        assert_eq!(output.matches("RRULE:").count(), 4);
+        assert!(output.contains("TRIGGER:-PT0M"));
+        let exception = SERIES.replace(
+            "END:VCALENDAR",
+            "BEGIN:VEVENT\nUID:weekly\n\
+            RECURRENCE-ID:20280227T090000Z\nSUMMARY:Excepción\nEND:VEVENT\nEND:VCALENDAR",
+        );
+        assert_eq!(
+            import(&db, &exception, no_ui)?,
+            "Nuevos 0 · Duplicados 0 · Omitidos 2"
+        );
+        assert_eq!(entries(&db)?.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn upgrades_legacy_agenda_without_changing_existing_events() -> Result<()> {
+        let db = Db::open(Path::new(":memory:"))?;
+        db.exec(
+            "CREATE TABLE rustbird_agenda(uid TEXT PRIMARY KEY, task INTEGER,
+            title TEXT, start TEXT, finish TEXT, location TEXT, notes TEXT,
+            done INTEGER, priority INTEGER)",
+            &[],
+        )?;
+        db.exec(
+            "INSERT INTO rustbird_agenda VALUES(
+            'old',0,'Llamada','20260501','20260502','','Notas',0,1)",
+            &[],
+        )?;
+        init(&db)?;
+        init(&db)?;
+        let old = &entries(&db)?[0];
+        assert_eq!(old.uid, "old");
+        assert_eq!(old.notes, "Notas");
+        assert!(old.rrule.is_empty() && old.reminder.is_none());
         Ok(())
     }
 }

@@ -23,6 +23,8 @@ static Obj event() {
 #include "feeds.inc"
 #include "oauth.inc"
 #include "accounts.inc"
+#include "dav_transport.inc"
+#include "dav.inc"
 static QPushButton *control(QWidget *w, QString name) {
     for (auto b : w->findChildren<QPushButton *>())
         if (b->accessibleName() == name)
@@ -153,6 +155,8 @@ int main() {
     });
     auto settings = call("settings", {{"email", "uno@example.org"}});
     assert(settings["password"] == "test" && settings["oauth"].toBool());
+    testDavTransport();
+    testDavDialogs();
     testOAuth();
     testAccounts(w);
     testContacts();

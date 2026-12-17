@@ -111,6 +111,8 @@ QPushButton *button(QString text, QString glyph = {}, QString style = {}, QStrin
 #include "feeds.inc"
 #include "rules.inc"
 #include "preferences.inc"
+#include "dav_transport.inc"
+#include "dav.inc"
 #include "oauth.inc"
 #include "accounts.inc"
 #include "mailbox.inc"
@@ -562,6 +564,8 @@ class Window : public QWidget {
         folderActions->addAction("Desplegar todas", this->folders, &QTreeWidget::expandAll);
         folderActions->addAction("Contraer todas", this->folders, &QTreeWidget::collapseAll);
         trayOptions(options);
+        action("Contactos CardDAV…", "carddav");
+        action("Calendario CalDAV…", "caldav");
         action("Estado de sincronización…", "sync-status");
         action("Opciones de correo…", "delivery");
         action("Búsquedas guardadas…", "saved");
@@ -1389,6 +1393,14 @@ extern "C" const char *rustbird_ui(const char *command, const char *input) {
             answer["password"] = pass.text();
     } else if (cmd == "delivery")
         answer = deliveryDialog(win.get(), o);
+    else if (cmd == "dav-request")
+        answer = davRequest(win.get(), o);
+    else if (cmd == "dav-settings")
+        answer = davDialog(win.get(), o);
+    else if (cmd == "dav-review")
+        answer = davReview(win.get(), o);
+    else if (cmd == "dav-result")
+        davResult(win.get(), o);
     else if (cmd == "sync-status")
         answer = syncStatusDialog(win.get(), o);
     else if (cmd == "schedule")

@@ -1,6 +1,7 @@
 use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=ui/desktop.cpp");
+    println!("cargo:rerun-if-changed=tests/dav_trust.cpp");
     println!("cargo:rerun-if-changed=ui/contacts.inc");
     println!("cargo:rerun-if-changed=ui/agenda.inc");
     println!("cargo:rerun-if-changed=ui/rich.inc");
@@ -12,6 +13,8 @@ fn main() {
     println!("cargo:rerun-if-changed=ui/accounts.inc");
     println!("cargo:rerun-if-changed=ui/mailbox.inc");
     println!("cargo:rerun-if-changed=ui/providers.inc");
+    println!("cargo:rerun-if-changed=ui/dav_transport.inc");
+    println!("cargo:rerun-if-changed=ui/dav.inc");
     let flags = Command::new("pkg-config")
         .args(["--cflags", "Qt5PrintSupport", "Qt5Network", "Qt5DBus"])
         .output()
@@ -25,6 +28,7 @@ fn main() {
         .cpp(true)
         .std("c++17")
         .pic(true)
+        .file("tests/dav_trust.cpp")
         .file("ui/desktop.cpp");
     for flag in String::from_utf8(flags.stdout).unwrap().split_whitespace() {
         build.flag(flag);

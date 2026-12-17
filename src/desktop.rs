@@ -388,6 +388,9 @@ impl App {
         self.profile_id = id;
         if changed {
             self.restore_session()?;
+            if self.interactive {
+                agenda::refresh_reminders(&self.db, ui)?;
+            }
         }
         self.folder = self.db.startup_folder(&FOLDERS)?;
         self.global = false;
@@ -858,6 +861,18 @@ impl App {
                     "Recuperado en Borradores"
                 });
             }
+            "carddav" | "caldav" => {
+                if !self.interactive {
+                    return Err("Abre el perfil normal para conectar una colección DAV".into());
+                }
+                let calendar = cmd == "caldav";
+                let sync = rustbird::dav::run(&self.db, calendar, ui);
+                if calendar {
+                    agenda::refresh_reminders(&self.db, ui)?;
+                }
+                sync?;
+                return Ok(true);
+            }
             "sync-status" => {
                 self.sync_status()?;
                 return Ok(true);
@@ -1306,6 +1321,9 @@ pub fn run(
         status(&format!("No se ha podido abrir la cuenta anterior ({e})"));
     }
     app.start_peers()?;
+    if app.interactive && app.profile_id == 0 {
+        agenda::refresh_reminders(&app.db, ui)?;
+    }
     if let Some(m) = initial {
         ui("show", json!({}));
         app.compose("compose", m)?;
@@ -1331,3 +1349,7 @@ pub fn run(
     ui("quit", json!({}));
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "dav_e2e.rs"]
+mod dav_e2e;

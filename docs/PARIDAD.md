@@ -1,4 +1,4 @@
-# Estado de compatibilidad de Rustbird 0.4.0
+# Estado de compatibilidad de Rustbird 0.5.0
 
 El objetivo es cubrir los flujos de trabajo de Thunderbird y Betterbird en
 Ubuntu. Las referencias son la [tabla de funciones de Betterbird](https://www.betterbird.eu/#featuretable),
@@ -24,11 +24,30 @@ sido revisado.
 | Envío | SMTP con TLS o STARTTLS, confirmación, Salida manual, recuperación de intentos interrumpidos y copia local | Envío programado, procesamiento por lotes y gestión de acuses |
 | Lectura | MIME, fuente del mensaje, texto, HTML pasivo bajo petición, impresión de texto, guardar adjuntos o EML | Formato HTML avanzado, imágenes incrustadas, codificación manual y previsualización de adjuntos |
 | Privacidad | TLS verificado, credenciales en sesión o llavero, bloqueo de recursos en el visor | Cifrado en reposo, OpenPGP, S/MIME, gestión de certificados y claves |
-| Contactos | Libreta local, vCard, alta desde el lector y autocompletado | CardDAV, LDAP, listas de distribución y más propiedades de contacto |
-| Agenda | Calendario mensual, eventos y tareas locales, importación y exportación ICS de entradas individuales | CalDAV, recurrencias, avisos, disponibilidad e invitaciones |
+| Contactos | Libreta local, vCard, alta desde el lector, autocompletado y CardDAV manual con revisión | Google Contacts, varias direcciones por ficha, LDAP, listas de distribución y más propiedades |
+| Agenda | Calendario mensual, eventos, tareas, ICS, series simples, avisos de eventos en la cuenta activa y CalDAV manual con revisión | Google Calendar, varias colecciones, zonas horarias en CalDAV, excepciones de series, disponibilidad e invitaciones |
 | Fuentes | Suscripciones RSS y Atom por HTTPS, descarga manual y búsqueda local | Actualización periódica, importación y exportación OPML y detección de fuentes |
 | Ubuntu | Paquete Debian, instalación por usuario, menú, mailto, impresión, revisión periódica, avisos e icono opcional de bandeja si el entorno lo ofrece | Minimización a bandeja, integración completa con el escritorio y accesibilidad verificada con lector de pantalla |
 | Otros servicios | Sin implementar | NNTP, chat, Movemail, Exchange y compatibilidad con extensiones de Thunderbird |
+
+## Prioridades de sincronización
+
+1. **Google Contacts**. Autorizar la libreta de manera independiente del correo,
+   descubrir las colecciones, admitir varias direcciones por persona y revisar
+   duplicados antes de sincronizar. La [guía de CardDAV de Google](https://developers.google.com/people/carddav)
+   requiere OAuth 2.0 y el descubrimiento de las URL de los recursos.
+2. **Google Calendar**. Solicitar los permisos de calendario cuando el usuario
+   lo active y permitir la selección de calendarios. Conservar zonas horarias,
+   excepciones e invitaciones. Véase la [guía de CalDAV de Google](https://developers.google.com/calendar/caldav/v2/guide).
+3. **Calendario del proveedor de correo**. Identificar con el usuario qué
+   servicio utiliza, qué protocolo ofrece y qué permisos necesita. Mantener
+   separados los calendarios de cada origen y dejar elegir el destino al
+   crear un evento.
+
+Estos tres pasos quedan pendientes. En 0.5.0 el inicio de sesión de Gmail
+solo cubre el correo. La aplicación no solicita acceso a la libreta ni a los
+calendarios de Google. La revisión de cambios y el aislamiento por colección
+se han probado con datos ficticios.
 
 ## Comparación con la serie 153
 
@@ -52,7 +71,7 @@ una copia local del listado como único argumento.
 
 ## Verificación realizada
 
-* **Rust** cuenta con 129 pruebas ordinarias en esta revisión y cuatro
+* **Rust** cuenta con 142 pruebas ordinarias en esta revisión y cinco
   comprobaciones que se ejecutan por separado. Cubren MIME, Cco, vCard,
   agenda, importación de perfiles, deduplicación, búsqueda, reglas, etiquetas,
   conversaciones, cuentas, Salida y protocolos. Se prueban ciclos entre
@@ -63,6 +82,9 @@ una copia local del listado como único argumento.
   arranca el binario en una sesión D-Bus aislada, recupera dos contraseñas
   ficticias del llavero, comprueba la simultaneidad de IDLE y de las descargas
   y combina marcas locales y remotas sin consultar una tercera cuenta.
+  Otro servidor HTTPS local verifica descargas, escrituras condicionales,
+  borrado y reutilización del llavero con CardDAV y CalDAV. También se prueban
+  conflictos, datos no compatibles y cambios de proveedor.
 * **Servicios públicos** verifica el saludo y TLS de IMAP y SMTP de Gmail,
   Outlook y Yahoo y una consulta al directorio de Thunderbird. Las pruebas
   de OAuth2 usan un navegador simulado y un servidor local. Queda pendiente
@@ -71,7 +93,7 @@ una copia local del listado como único argumento.
   selección, carpetas, zoom, diseño, edición HTML, bloqueo de recursos,
   bandeja unificada, detección de servidores, opciones de correo, cancelación
   de cambios, búsquedas, contactos, agenda, tareas y fuentes. La prueba no imprime en una impresora física.
-* **Actualización** importa siete mensajes con los paquetes 0.1.0, 0.2.1 y 0.3.0 y compara
+* **Actualización** importa siete mensajes con los paquetes 0.1.0, 0.2.1, 0.3.0 y 0.4.0 y compara
   las tablas, las marcas, los adjuntos, la copia privada y el índice tras
   abrir la base con el ejecutable nuevo. Repetir la importación no añade copias.
 * **Carga** mide tiempo y memoria con 10.000 mensajes sintéticos. Los números

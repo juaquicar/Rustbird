@@ -1,6 +1,6 @@
 # Rustbird para Ubuntu
 
-Rustbird 0.4.0 es un cliente de correo experimental con núcleo en Rust y una
+Rustbird 0.5.0 es un cliente de correo experimental con núcleo en Rust y una
 interfaz de escritorio Qt Widgets en C++. Al abrirlo se usa un perfil persistente.
 Puedes importar correo local, conectar varias cuentas y trabajar con adjuntos,
 contactos, calendarios, tareas y fuentes RSS o Atom.
@@ -32,7 +32,7 @@ Elige una sola modalidad. Para instalar en todo el equipo con APT, desde la raí
 del repositorio y con el paquete ya compilado para Ubuntu amd64, ejecuta
 
 ~~~sh
-sudo apt install ./dist/rustbird_0.4.0_amd64.deb
+sudo apt install ./dist/rustbird_0.5.0_amd64.deb
 ~~~
 
 Si las bibliotecas ya están instaladas, puedes instalar solo para tu usuario
@@ -69,7 +69,7 @@ como opción para enlaces mailto sin cambiar el cliente predeterminado.
 4. Pulsa **F5** para recibir. Las operaciones que modifican el servidor se
    explican en [Sincronización IMAP](#sincronización-imap).
 
-### Autorizar Google y Microsoft
+### Autorizar el correo de Google y Microsoft
 
 Esta compilación no incluye identificadores de cliente registrados. Crea un
 registro de escritorio para tu instalación o usa el que facilite el responsable
@@ -247,11 +247,52 @@ sujeto también al límite del mensaje completo.
 
 * **Libreta de direcciones** importa y exporta vCard UTF-8. Cada dirección
   tiene una ficha. También puedes añadir al remitente desde el lector.
-* **Calendario** y **Tareas** admiten entradas individuales e intercambio ICS.
-  Se omiten series recurrentes, alarmas y eventos con duración DURATION.
+* **Calendario** y **Tareas** permiten importar y exportar archivos ICS. En
+  el calendario puedes crear series diarias, semanales, mensuales y anuales,
+  con intervalo, número de repeticiones o fecha límite. Al editar o borrar
+  una serie cambian todas sus apariciones. Los avisos de eventos se pueden
+  programar hasta una semana antes y requieren que Rustbird siga abierto con
+  la cuenta activa. Las tareas son individuales y carecen de avisos.
 * **Fuentes RSS y Atom** permite añadir una URL HTTPS, actualizarla manualmente
   y leer entradas de texto bajo Fuentes. Límite de 2 MiB, 500 entradas y
   15 segundos por solicitud. Cancelar la suscripción conserva los artículos.
+
+### Sincronizar la libreta y el calendario
+
+Cada cuenta admite una libreta CardDAV y una colección CalDAV a la vez.
+La sincronización es manual. Empieza con una colección de prueba y conserva
+una copia de tus datos. La versión 0.5.0 se ha verificado con un servidor
+HTTPS local y datos ficticios. El acceso a Google Contacts y Google Calendar
+queda para una [fase posterior](docs/PARIDAD.md#prioridades-de-sincronización).
+
+1. Elige la cuenta y abre **Menú → Contactos CardDAV** o **Menú → Calendario
+   CalDAV**. Introduce la URL HTTPS final de la colección, el usuario y la
+   contraseña de aplicación que indique tu proveedor. Se admite autenticación
+   HTTP Basic sobre TLS, sin redirecciones ni descubrimiento automático.
+   Puedes guardar la contraseña en el llavero de Ubuntu.
+2. Pulsa **Revisar cambios**. Rustbird compara las versiones del servidor con
+   las de la última sincronización. Selecciona una fila para comparar sus
+   campos y elegir la acción que se aplicará. Inicialmente solo se seleccionan
+   las altas del servidor. **Omitir todo** desmarca todas las acciones.
+3. Pulsa **Aplicar cambios**. Enviar, reemplazar o borrar datos requiere una
+   segunda confirmación. Si una operación falla se interrumpe el proceso y
+   se conservan las anteriores. Vuelve a revisar la colección para continuar.
+4. Para quitar la configuración y las credenciales guardadas usa **Desvincular**.
+   Se conservan las fichas, los eventos y su historial de sincronización.
+   Los elementos asociados a otra colección se excluyen del envío de altas.
+
+**Límites de compatibilidad**
+
+* El servidor debe proporcionar identificadores estables y etiquetas de versión
+  fuertes (ETag). Se admiten hasta 10.000 recursos, 8 MiB de listado, 4 MiB por
+  recurso y 64 MiB de cambios descargados durante la revisión.
+* CardDAV admite una vCard 3 o 4 con UID y una dirección por recurso. Las altas
+  con una dirección ya existente y otro UID se omiten. Al modificar una ficha
+  se conservan propiedades remotas como fotos y teléfonos secundarios.
+* CalDAV admite un evento o tarea compatible por recurso. Se admiten fechas
+  de día completo y horas UTC o locales sin zona explícita. Se omiten objetos
+  con TZID, VTIMEZONE, DURATION, asistentes, excepciones de serie o propiedades
+  que Rustbird no puede conservar. El recuento final indica los incompatibles.
 
 ### Terminal y datos
 
@@ -294,7 +335,7 @@ scripts/bench.sh
 scripts/package.sh
 ~~~
 
-El empaquetado usa dpkg-shlibdeps y genera **dist/rustbird_0.4.0_amd64.deb**.
+El empaquetado usa dpkg-shlibdeps y genera **dist/rustbird_0.5.0_amd64.deb**.
 Los artefactos de dist quedan fuera de Git. La prueba opcional
 **scripts/test-upgrade.sh** usa el paquete 0.1.0 de dist y el binario actual
 para comparar los datos de un perfil temporal antes y después de migrar.
@@ -302,6 +343,8 @@ También admite **scripts/test-upgrade.sh dist/rustbird_0.2.1_amd64.deb**.
 La prueba del llavero crea su propia sesión D-Bus y ejecuta la interfaz
 contra un servidor TLS local. Comprueba dos buzones simultáneos y verifica
 que un tercer perfil sin recepción en segundo plano permanece desconectado.
+También prueba CardDAV y CalDAV sobre HTTPS local, con un certificado efímero,
+credenciales separadas y comprobaciones de versión en las escrituras.
 
 Estas dos pruebas opcionales acceden a servidores públicos. La primera comprueba
 el saludo y TLS de Gmail, Outlook y Yahoo sin iniciar sesión. La segunda consulta
@@ -320,11 +363,11 @@ el arranque del proceso.
 
 | Operación | Tiempo | Pico de memoria residente |
 | --- | ---: | ---: |
-| Importación e indexación | 0,38 s | 28,4 MiB |
-| Consulta por dos términos | 0,01 s | 24,7 MiB |
-| Apertura y captura PNG con Qt sin pantalla | 0,07 s | 55,9 MiB |
+| Importación e indexación | 0,40 s | 27,8 MiB |
+| Consulta por dos términos | < 0,01 s | 25,4 MiB |
+| Apertura y captura PNG con Qt sin pantalla | 0,07 s | 56,4 MiB |
 
-Ejecutable de 3.608.256 bytes, sin las bibliotecas compartidas del sistema.
+Ejecutable de 3.795.488 bytes, sin las bibliotecas compartidas del sistema.
 La base ocupó 28.274.688 bytes. Estas mediciones no incluyen adjuntos grandes,
 latencia de red ni una comparación directa con Betterbird.
 

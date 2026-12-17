@@ -12,6 +12,8 @@ use std::{
     os::unix::fs::OpenOptionsExt,
 };
 
+pub(super) mod carddav;
+
 fn book(store: &Store) -> Result<&Db> {
     let db = store.connection();
     db.exec(

@@ -19,4 +19,5 @@ env -i HOME="$tmp" TMPDIR="$tmp" PATH=/usr/bin:/bin LANG=C.UTF-8 XDG_RUNTIME_DIR
     "$1" --ignored --exact isolated_secret_service
     "$2" --ignored --exact desktop::session::tests::persisted_session_is_scoped_and_rotates
     python3 scripts/test-idle.py "$2" "$3"
+    python3 scripts/test-dav.py "$2"
 ' _ "$bin" "$session" "${CARGO_TARGET_DIR:-target}/debug/rustbird"

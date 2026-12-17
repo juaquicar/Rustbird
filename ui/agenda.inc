@@ -14,14 +14,128 @@ static QString agendaStamp(QDateTime dt, bool day) {
     return day ? dt.date().toString("yyyyMMdd") : dt.toUTC().toString(agendaTimeFormat) + "Z";
 }
 
+// A series stays one database row. The visible copies only carry display
+// times, so editing any occurrence always opens the original start and end.
+struct AgendaRule {
+    QString frequency, until;
+    int interval = 1, count = 0;
+    explicit AgendaRule(QString rule) {
+        for (auto part : rule.split(';')) {
+            auto key = part.section('=', 0, 0), value = part.section('=', 1, 1);
+            if (key == "FREQ")
+                frequency = value;
+            if (key == "INTERVAL")
+                interval = qBound(1, value.toInt(), 9999);
+            if (key == "UNTIL")
+                until = value;
+            if (key == "COUNT")
+                count = value.toInt();
+        }
+    }
+};
+
+using AgendaSpan = QPair<QDateTime, QDateTime>;
+static QVector<AgendaSpan> agendaOccurrences(const Obj &item, QDate first, QDate last) {
+    auto raw = str(item, "start");
+    auto start = agendaTime(raw), end = agendaTime(str(item, "end"));
+    AgendaRule rule(str(item, "rrule"));
+    if (rule.frequency.isEmpty())
+        return {{start, end}};
+    if (!start.isValid() || !end.isValid())
+        return {};
+    bool day = raw.size() == 8;
+    if (raw.endsWith('Z')) {
+        start = start.toUTC();
+        end = end.toUTC();
+    }
+    const auto anchor = start.date();
+    const auto days = anchor.daysTo(end.date());
+    const auto seconds = start.secsTo(end);
+    const auto limit = agendaTime(rule.until);
+    const bool months = rule.frequency == "MONTHLY" || rule.frequency == "YEARLY";
+    int step = rule.interval * (rule.frequency == "WEEKLY"   ? 7
+                                : rule.frequency == "YEARLY" ? 12
+                                                             : 1);
+    // Include events spanning the start of the view and a margin for UTC offsets.
+    auto lower = first.addDays(-days - 2), upper = last.addDays(2);
+    int distance = months ? (lower.year() - anchor.year()) * 12 + lower.month() - anchor.month()
+                          : int(anchor.daysTo(lower));
+    int index = qMax(0, distance / step);
+    // Invalid month days and nonexistent local times are skipped, not counted.
+    // COUNT is bounded by the parser. Open-ended series jump directly to the view.
+    if (rule.count && ((months && anchor.day() > 28) || start.timeSpec() == Qt::LocalTime))
+        index = 0;
+    QVector<AgendaSpan> result;
+    for (int ordinal = index; !rule.count || ordinal < rule.count; ++index) {
+        const auto d = months ? anchor.addMonths(index * step) : anchor.addDays(index * step);
+        if (!d.isValid() || d > upper || d.year() > 9999)
+            break;
+        if (months && d.day() != anchor.day())
+            continue;
+        auto at = day ? d.startOfDay() : QDateTime(d, start.time(), start.timeSpec());
+        if (!at.isValid())
+            continue;
+        if (limit.isValid() && at > limit)
+            break;
+        ++ordinal;
+        auto finish = day ? d.addDays(days).startOfDay() : at.addSecs(seconds);
+        at = at.toLocalTime();
+        finish = finish.toLocalTime();
+        if (at.date() <= last && finish.addMSecs(-1).date() >= first)
+            result.append({at, finish});
+    }
+    return result;
+}
+
+static void agendaReminders(Array rows) {
+    static QPointer<QTimer> timer;
+    if (timer)
+        delete timer.data();
+    if (rows.isEmpty())
+        return;
+    timer = new QTimer(qApp);
+    timer->setObjectName("agendaReminders");
+    timer->setInterval(30000);
+    QObject::connect(
+        timer, &QTimer::timeout, timer, [rows, previous = QDateTime::currentDateTime()]() mutable {
+            const auto now = QDateTime::currentDateTime();
+            const auto since = qMax(previous, now.addSecs(-300));
+            previous = now;
+            for (auto row : rows) {
+                const auto item = row.toObject();
+                const auto advance = item["reminder"].toInt() * 60;
+                const auto spans = agendaOccurrences(item, since.addSecs(advance).date(),
+                                                     now.addSecs(advance).date());
+                for (const auto &span : spans) {
+                    auto due = span.first.addSecs(-advance);
+                    if (due <= since || due > now)
+                        continue;
+                    // Keep titles and locations off the desktop lock screen.
+                    auto m = QDBusMessage::createMethodCall(
+                        "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                        "org.freedesktop.Notifications", "Notify");
+                    m << QString("Rustbird") << uint(0) << QString("rustbird")
+                      << QString("Rustbird") << QString("Tienes un aviso en el calendario")
+                      << QStringList{} << QVariantMap{} << int(10000);
+                    QDBusConnection::sessionBus().send(m);
+                    return; // Coalesce concurrent reminders.
+                }
+            }
+        });
+    timer->start();
+}
+
 static Obj agendaEdit(QWidget *parent, Obj item, bool task, QDate date) {
     const bool fresh = str(item, "uid").isEmpty();
-    const bool day = fresh ? task : str(item, "start").size() == 8 ||
-                                     str(item, "end").size() == 8;
+    const bool day = fresh ? task : str(item, "start").size() == 8 || str(item, "end").size() == 8;
     QDialog d(parent);
     d.setWindowTitle(task ? (fresh ? "Nueva tarea" : "Editar tarea")
                           : (fresh ? "Nuevo evento" : "Editar evento"));
-    d.resize(530, 490);
+    const auto original = str(item, "rrule");
+    AgendaRule rule(original);
+    if (!original.isEmpty())
+        d.setWindowTitle("Editar toda la serie");
+    d.resize(550, task ? 490 : 580);
     auto col = boxLayout<Col>(&d, 24, 22, 12);
     col->addWidget(label(d.windowTitle(), "title"));
     QLineEdit title(str(item, "title")), location(str(item, "location"));
@@ -96,6 +210,75 @@ static Obj agendaEdit(QWidget *parent, Obj item, bool task, QDate date) {
         priority.addItem(QString::number(rank), rank);
     priority.setCurrentIndex(priority.findData(rank));
     grid->addRow("Prioridad", &priority);
+    QComboBox frequency, stop, reminder;
+    QSpinBox interval, count;
+    QDateEdit limit;
+    if (!task) {
+        frequency.setAccessibleName("Repetición");
+        frequency.addItem("Sin repetición", "");
+        frequency.addItem("Diaria", "DAILY");
+        frequency.addItem("Semanal", "WEEKLY");
+        frequency.addItem("Mensual", "MONTHLY");
+        frequency.addItem("Anual", "YEARLY");
+        frequency.setCurrentIndex(qMax(0, frequency.findData(rule.frequency)));
+        auto repeat = boxLayout<Row>(nullptr, 0, 0, 6);
+        interval.setAccessibleName("Intervalo de repetición");
+        interval.setRange(1, 9999);
+        interval.setValue(rule.interval);
+        interval.setPrefix("Cada ");
+        repeat->addWidget(&frequency, 1);
+        repeat->addWidget(&interval, 1);
+        grid->addRow("Repetición", repeat);
+        stop.setAccessibleName("Fin de la serie");
+        stop.addItems({"Sin fin", "Hasta el día", "Tras un número de citas"});
+        stop.setCurrentIndex(rule.count ? 2 : rule.until.isEmpty() ? 0 : 1);
+        count.setRange(1, 9999);
+        count.setValue(rule.count ? rule.count : 10);
+        count.setAccessibleName("Número de citas");
+        count.setToolTip("Se incluye el primer evento");
+        limit.setAccessibleName("Último día");
+        limit.setLocale(QLocale("es_ES"));
+        limit.setDisplayFormat("dd/MM/yyyy");
+        limit.setCalendarPopup(true);
+        limit.setDate(rule.until.isEmpty() ? start.date().addMonths(1)
+                                           : agendaTime(rule.until).date());
+        auto ends = boxLayout<Row>(nullptr, 0, 0, 6);
+        ends->addWidget(&stop, 1);
+        ends->addWidget(&limit, 1);
+        ends->addWidget(&count, 1);
+        auto endsLabel = label("Fin de serie");
+        grid->addRow(endsLabel, ends);
+        auto updateRule = [&, endsLabel] {
+            auto enabled = frequency.currentIndex() > 0;
+            interval.setVisible(enabled);
+            const auto units = interval.value() == 1
+                                   ? QStringList{"", " día", " semana", " mes", " año"}
+                                   : QStringList{"", " días", " semanas", " meses", " años"};
+            interval.setSuffix(units.at(frequency.currentIndex()));
+            stop.setVisible(enabled);
+            endsLabel->setVisible(enabled);
+            limit.setVisible(enabled && stop.currentIndex() == 1);
+            count.setVisible(enabled && stop.currentIndex() == 2);
+        };
+        updateRule();
+        for (auto combo : {&frequency, &stop})
+            QObject::connect(combo, qOverload<int>(&QComboBox::currentIndexChanged), &d,
+                             updateRule);
+        QObject::connect(&interval, qOverload<int>(&QSpinBox::valueChanged), &d, updateRule);
+        reminder.setAccessibleName("Aviso");
+        reminder.addItem("Sin aviso", -1);
+        reminder.addItem("Al comenzar", 0);
+        for (int minutes : {5, 10, 15, 30, 60})
+            reminder.addItem(QString("%1 minutos antes").arg(minutes), minutes);
+        reminder.addItem("24 horas antes", 1440);
+        auto minutes = item["reminder"].toInt(-1);
+        if (reminder.findData(minutes) < 0)
+            reminder.addItem(QString("%1 minutos antes").arg(minutes), minutes);
+        reminder.setCurrentIndex(reminder.findData(minutes));
+        reminder.setToolTip("Aviso de escritorio con Rustbird abierto y la cuenta activa. "
+                            "Los eventos de día completo empiezan a medianoche.");
+        grid->addRow("Aviso", &reminder);
+    }
     col->addLayout(grid);
     QPlainTextEdit notes;
     notes.setPlaceholderText("Notas");
@@ -110,11 +293,21 @@ static Obj agendaEdit(QWidget *parent, Obj item, bool task, QDate date) {
     col->addLayout(actions);
     QObject::connect(cancel, &QPushButton::clicked, &d, &QDialog::reject);
     QObject::connect(save, &QPushButton::clicked, &d, [&] {
-        auto first = from.isEnabled() ? agendaStamp(from.dateTime(), allDay.isChecked()) : QString();
+        // Newly created series use wall-clock time, preserving the local hour
+        // through DST. Imported UTC series remain anchored to UTC.
+        const bool recurring = !task && frequency.currentIndex() > 0;
+        auto oldTime = str(item, "start").isEmpty() ? str(item, "end") : str(item, "start");
+        const bool floating =
+            oldTime.size() == 15 || (recurring && (original.isEmpty() || oldTime.size() == 8));
+        auto stamp = [&](QDateTime dt) {
+            return floating && !allDay.isChecked() ? dt.toString(agendaTimeFormat)
+                                                   : agendaStamp(dt, allDay.isChecked());
+        };
+        auto first = from.isEnabled() ? stamp(from.dateTime()) : QString();
         auto lastDate = until.dateTime();
         if (!task && allDay.isChecked())
             lastDate = lastDate.addDays(1);
-        auto last = until.isEnabled() ? agendaStamp(lastDate, allDay.isChecked()) : QString();
+        auto last = until.isEnabled() ? stamp(lastDate) : QString();
         if (title.text().trimmed().isEmpty()) {
             QMessageBox::warning(&d, "Agenda", "Escribe un título.");
             title.setFocus();
@@ -127,14 +320,49 @@ static Obj agendaEdit(QWidget *parent, Obj item, bool task, QDate date) {
         }
         if (title.text().toUtf8().size() > 4096 || location.text().toUtf8().size() > 4096 ||
             notes.toPlainText().toUtf8().size() > 65536) {
-            QMessageBox::warning(&d, "Agenda", "El título y el lugar admiten 4 KiB cada uno. "
-                                               "Las notas admiten 64 KiB.");
+            QMessageBox::warning(&d, "Agenda",
+                                 "El título y el lugar admiten 4 KiB cada uno. "
+                                 "Las notas admiten 64 KiB.");
             return;
         }
-        item = {{"action", "save"}, {"uid", str(item, "uid")}, {"task", task},
-                {"title", title.text().trimmed()}, {"location", location.text().trimmed()},
-                {"notes", notes.toPlainText()}, {"start", first}, {"end", last},
-                {"done", completed.isChecked()}, {"priority", priority.currentData().toInt()}};
+        QString rrule;
+        if (recurring) {
+            if (from.date().daysTo(lastDate.date()) > 366) {
+                QMessageBox::warning(&d, "Agenda", "Cada cita puede durar hasta 366 días.");
+                return;
+            }
+            rrule = "FREQ=" + frequency.currentData().toString();
+            if (interval.value() != 1)
+                rrule += ";INTERVAL=" + QString::number(interval.value());
+            if (stop.currentIndex() == 1) {
+                auto cutoff = stamp(QDateTime(limit.date(), QTime(23, 59, 59)));
+                if (rule.until.size() == first.size() &&
+                    limit.date() == agendaTime(rule.until).date())
+                    cutoff = rule.until;
+                if (cutoff < first) {
+                    QMessageBox::warning(&d, "Agenda", "La serie termina antes de empezar.");
+                    return;
+                }
+                rrule += ";UNTIL=" + cutoff;
+            } else if (stop.currentIndex() == 2) {
+                rrule += ";COUNT=" + QString::number(count.value());
+            }
+        }
+        const int minutes = task ? -1 : reminder.currentData().toInt();
+        item = {{"action", "save"},
+                {"uid", str(item, "uid")},
+                {"task", task},
+                {"title", title.text().trimmed()},
+                {"location", location.text().trimmed()},
+                {"notes", notes.toPlainText()},
+                {"start", first},
+                {"end", last},
+                {"done", completed.isChecked()},
+                {"priority", priority.currentData().toInt()},
+                {"rrule", rrule},
+                {"reminder", minutes < 0 ? QJsonValue() : QJsonValue(minutes)},
+                {"metadata", str(item, "metadata")},
+                {"alarmText", minutes < 0 ? QString() : str(item, "alarmText")}};
         d.accept();
     });
     title.setFocus();
@@ -188,6 +416,12 @@ class Agenda : public QDialog {
         toggle->setVisible(tasks);
         toggle->setText(item["done"].toBool() ? "Reabrir" : "Completar");
         QStringList lines;
+        if (!str(item, "rrule").isEmpty())
+            lines << "Editar y eliminar afectan a toda la serie.";
+        if (item["reminder"].isDouble()) {
+            int m = item["reminder"].toInt();
+            lines << (m ? QString("Aviso %1 minutos antes").arg(m) : QString("Aviso al comenzar"));
+        }
         for (auto key : {"title", "location", "notes"})
             if (!str(item, key).isEmpty())
                 lines << str(item, key);
@@ -195,7 +429,7 @@ class Agenda : public QDialog {
         details->setVisible(selected);
     }
     void render() {
-        auto keep = str(current(), "uid");
+        auto keep = str(current(), "uid"), occurrence = str(current(), "occurrence");
         auto date = calendar->selectedDate(), first = date, last = date;
         auto month = QDate(calendar->yearShown(), calendar->monthShown(), 1);
         auto view = scope->currentIndex();
@@ -224,39 +458,54 @@ class Agenda : public QDialog {
                 !str(item, "notes").contains(q, Qt::CaseInsensitive) &&
                 !str(item, "location").contains(q, Qt::CaseInsensitive))
                 continue;
-            auto start = agendaTime(str(item, "start")), end = agendaTime(str(item, "end"));
             bool day = str(item, "start").size() == 8 || str(item, "end").size() == 8;
-            auto at = tasks && end.isValid() ? end : start;
-            auto through = tasks ? at.date() : end.addMSecs(-1).date();
-            if (at.isValid()) {
-                auto from = qMax(at.date(), month.addDays(-7));
-                auto to = qMin(through, month.addDays(41));
-                for (auto d = from; d <= to; d = d.addDays(1))
-                    marks.insert(d);
+            auto spans = agendaOccurrences(item, month.addDays(-7), month.addDays(41));
+            for (const auto &span : spans) {
+                auto at = tasks && span.second.isValid() ? span.second : span.first;
+                auto through = tasks ? at.date() : span.second.addMSecs(-1).date();
+                if (at.isValid()) {
+                    auto from = qMax(at.date(), month.addDays(-7));
+                    auto to = qMin(through, month.addDays(41));
+                    for (auto d = from; d <= to; d = d.addDays(1))
+                        marks.insert(d);
+                }
             }
-            if (view != 3 && (!at.isValid() || at.date() > last || through < first))
-                continue;
-            QString when;
-            if (tasks) {
-                when = done ? "Completada" : "Pendiente";
-                if (end.isValid() && !done && (day ? end.date() < now.date() : end < now))
-                    when = "Vencida";
-                when += end.isValid() ? "   ·   " + format(end, day) : "   ·   Sin vencimiento";
-            } else {
-                when = format(start, day);
-                if (day)
-                    when += through == start.date() ? "   ·   Todo el día"
-                                                    : "  –  " + through.toString("dd/MM/yyyy");
-                else
-                    when += "  –  " + (start.date() == end.date() ? end.toString("HH:mm")
-                                                                  : format(end, false));
+            // All shows each series only once, including series with no visible dates.
+            if (view == 3)
+                spans = {{agendaTime(str(item, "start")), agendaTime(str(item, "end"))}};
+            else if (first < month.addDays(-7) || last > month.addDays(41))
+                spans = agendaOccurrences(item, first, last);
+            for (const auto &span : spans) {
+                auto start = span.first, end = span.second;
+                auto at = tasks && end.isValid() ? end : start;
+                auto through = tasks ? at.date() : end.addMSecs(-1).date();
+                if (view != 3 && (!at.isValid() || at.date() > last || through < first))
+                    continue;
+                QString when;
+                if (tasks) {
+                    when = done ? "Completada" : "Pendiente";
+                    if (end.isValid() && !done && (day ? end.date() < now.date() : end < now))
+                        when = "Vencida";
+                    when += end.isValid() ? "   ·   " + format(end, day) : "   ·   Sin vencimiento";
+                } else {
+                    when = format(start, day);
+                    if (day)
+                        when += through == start.date() ? "   ·   Todo el día"
+                                                        : "  –  " + through.toString("dd/MM/yyyy");
+                    else
+                        when += "  –  " + (start.date() == end.date() ? end.toString("HH:mm")
+                                                                      : format(end, false));
+                }
+                if (!str(item, "rrule").isEmpty())
+                    when += "   ·   Serie";
+                const auto rank = item["priority"].toInt();
+                if (rank > 0 && rank < 5)
+                    when += "   ·   Prioridad alta";
+                QString sort = done ? "1" : "0";
+                sort += at.isValid() ? at.toString(agendaTimeFormat) : "z";
+                item["occurrence"] = at.toString(agendaTimeFormat);
+                visible.insert(sort, {when, item});
             }
-            const auto rank = item["priority"].toInt();
-            if (rank > 0 && rank < 5)
-                when += "   ·   Prioridad alta";
-            QString sort = done ? "1" : "0";
-            sort += at.isValid() ? at.toString(agendaTimeFormat) : "z";
-            visible.insert(sort, {when, item});
         }
 
         calendar->setDateTextFormat(QDate(), QTextCharFormat());
@@ -266,10 +515,11 @@ class Agenda : public QDialog {
         mark.setBackground(QColor("#e6f0ff"));
         for (auto d : marks)
             calendar->setDateTextFormat(d, mark);
-        auto range = view == 0 ? spanish.toString(date, "dddd, d 'de' MMMM")
-                   : view == 1 ? first.toString("dd/MM") + "  –  " + last.toString("dd/MM/yyyy")
-                   : view == 2 ? spanish.toString(month, "MMMM yyyy")
-                   : tasks ? QString("Todas las tareas") : QString("Todos los eventos");
+        auto range = view == 0   ? spanish.toString(date, "dddd, d 'de' MMMM")
+                     : view == 1 ? first.toString("dd/MM") + "  –  " + last.toString("dd/MM/yyyy")
+                     : view == 2 ? spanish.toString(month, "MMMM yyyy")
+                     : tasks     ? QString("Todas las tareas")
+                                 : QString("Todos los eventos");
         range[0] = range.at(0).toUpper();
         heading->setText(range + "   ·   " + QString::number(visible.size()));
         QSignalBlocker block(list);
@@ -278,13 +528,14 @@ class Agenda : public QDialog {
             const auto &item = pair.second;
             auto row = new QListWidgetItem(str(item, "title") + "\n" + pair.first, list);
             row->setData(Qt::UserRole, item);
-            if (str(item, "uid") == keep)
+            if (str(item, "uid") == keep && str(item, "occurrence") == occurrence)
                 list->setCurrentItem(row);
         }
         if (!list->currentItem() && list->count())
             list->setCurrentRow(0);
-        hint->setText(!q.isEmpty() ? "Sin coincidencias" :
-                      tasks ? "No hay tareas en esta vista" : "No hay eventos en esta vista");
+        hint->setText(!q.isEmpty() ? "Sin coincidencias"
+                      : tasks      ? "No hay tareas en esta vista"
+                                   : "No hay eventos en esta vista");
         hint->setVisible(visible.isEmpty());
         list->setVisible(!visible.isEmpty());
         updateDetails();
@@ -342,7 +593,8 @@ class Agenda : public QDialog {
         left->addLayout(dateActions);
         left->addStretch();
         auto help = label("Las fechas en azul tienen elementos.\n"
-                          "Haz doble clic en un día para añadir uno.", "muted");
+                          "Haz doble clic en un día para añadir uno.",
+                          "muted");
         left->addWidget(help);
         panes->addLayout(left, 4);
         auto right = boxLayout<Col>(nullptr, 0, 0, 12);
@@ -379,7 +631,7 @@ class Agenda : public QDialog {
         root->addLayout(panes, 1);
         root->addWidget(line());
         auto footer = boxLayout<Row>(nullptr, 0, 0, 6);
-        auto load = button("Importar ICS", "import", {}, "Eventos y tareas individuales");
+        auto load = button("Importar ICS", "import", {}, "Importar eventos, series y tareas");
         auto save = button("Exportar ICS", {}, {}, "Guardar todos los eventos y tareas");
         auto close = button("Cerrar", {}, "chip");
         footer->addWidget(load);
@@ -410,12 +662,14 @@ class Agenda : public QDialog {
         connect(create, &QPushButton::clicked, this, [this] { modify({}); });
         create->setShortcut(QKeySequence::New);
         connect(edit, &QPushButton::clicked, this, [this] { modify(current()); });
-        connect(toggle, &QPushButton::clicked, this, [this] {
-            submit({{"action", "toggle"}, {"uid", str(current(), "uid")}});
-        });
+        connect(toggle, &QPushButton::clicked, this,
+                [this] { submit({{"action", "toggle"}, {"uid", str(current(), "uid")}}); });
         connect(remove, &QPushButton::clicked, this, [this] {
             QMessageBox box(QMessageBox::Question, "Agenda",
-                            tasks ? "¿Eliminar esta tarea?" : "¿Eliminar este evento?",
+                            tasks ? "¿Eliminar esta tarea?"
+                            : str(current(), "rrule").isEmpty()
+                                ? "¿Eliminar este evento?"
+                                : "¿Eliminar toda la serie, incluidas todas sus fechas?",
                             QMessageBox::Yes | QMessageBox::Cancel, this);
             box.button(QMessageBox::Yes)->setText("Eliminar");
             box.button(QMessageBox::Cancel)->setText("Cancelar");
@@ -424,8 +678,8 @@ class Agenda : public QDialog {
                 submit({{"action", "delete"}, {"uid", str(current(), "uid")}});
         });
         connect(load, &QPushButton::clicked, this, [this] {
-            auto path = QFileDialog::getOpenFileName(this, "Importar eventos y tareas",
-                                                     {}, "iCalendar (*.ics *.ICS)");
+            auto path = QFileDialog::getOpenFileName(this, "Importar eventos y tareas", {},
+                                                     "iCalendar (*.ics *.ICS)");
             if (!path.isEmpty())
                 submit({{"action", "import"}, {"path", path}});
         });
@@ -471,6 +725,10 @@ class Agenda : public QDialog {
 };
 
 static Obj agendaDialog(QWidget *parent, const Obj &o) {
+    if (o.contains("reminders")) {
+        agendaReminders(o["reminders"].toArray());
+        return {};
+    }
     if (o.contains("zone")) {
         auto zone = str(o, "zone").toUtf8();
         if (!QTimeZone::isTimeZoneIdAvailable(zone))

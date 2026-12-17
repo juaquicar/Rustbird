@@ -1,6 +1,7 @@
 pub mod agenda;
 pub mod contacts;
 mod conversations;
+pub mod dav;
 pub mod feeds;
 mod folders;
 pub mod mail;
