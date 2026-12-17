@@ -107,8 +107,20 @@ impl Account {
             .split_once(':')
             .and_then(|(l, h)| Some((l.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
             .unwrap_or((0, 0));
+        // The initial search needs only the last 50 sequence numbers, even
+        // when there are years of mail in the inbox.
+        let exists = info.iter().find_map(|s| {
+            s.strip_prefix("* ")?
+                .strip_suffix(" EXISTS")?
+                .parse::<u32>()
+                .ok()
+        });
         let query = if high == 0 {
-            "UID SEARCH ALL".into()
+            match exists {
+                Some(0) => return Ok(Report::default()),
+                Some(n) if n > 50 => format!("UID SEARCH {}:*", n - 49),
+                _ => "UID SEARCH ALL".into(),
+            }
         } else if older {
             if low <= 1 {
                 return Ok(Report::default());
@@ -137,12 +149,14 @@ impl Account {
         let mut report = Report::default();
         for (i, uid) in uids.into_iter().enumerate() {
             let tag = i + 4;
+            let limit = MAX_MESSAGE + 1;
             write!(
                 conn.get_mut(),
-                "R{tag} UID FETCH {uid} (UID FLAGS BODY.PEEK[])\r\n"
+                "R{tag} UID FETCH {uid} (UID FLAGS BODY.PEEK[]<0.{limit}>)\r\n"
             )?;
             conn.get_mut().flush()?;
             let mut got = false;
+            let mut oversized = false;
             let mut flags = String::new();
             let mut bytes = Vec::new();
             loop {
@@ -156,11 +170,22 @@ impl Account {
                     }
                     got = true;
                     let len = n.parse::<usize>()?;
-                    if len > MAX_MESSAGE {
-                        return Err(format!("El correo IMAP {uid} supera 32 MiB").into());
+                    if len > limit {
+                        return Err("El servidor excedió el límite de descarga solicitado".into());
                     }
-                    bytes.resize(len, 0);
-                    conn.read_exact(&mut bytes)?;
+                    oversized = len > MAX_MESSAGE;
+                    if oversized {
+                        let count = std::io::copy(
+                            &mut conn.by_ref().take(len as u64),
+                            &mut std::io::sink(),
+                        )?;
+                        if count != len as u64 {
+                            return Err("Descarga IMAP incompleta".into());
+                        }
+                    } else {
+                        bytes.resize(len, 0);
+                        conn.read_exact(&mut bytes)?;
+                    }
                     flags = response;
                 } else if got {
                     flags.push_str(&response);
@@ -178,7 +203,9 @@ impl Account {
             {
                 return Err("UID ausente o inesperado en la descarga".into());
             }
-            if db.receive(
+            if oversized {
+                report.skipped += 1;
+            } else if db.receive(
                 &bytes,
                 flags.contains("\\SEEN"),
                 flags.contains("\\FLAGGED"),
@@ -370,6 +397,31 @@ mod tests {
             0
         );
         assert!(second.log().contains("UID SEARCH UID 11:*"));
+    }
+    #[test]
+    fn initial_window_and_incomplete_download_never_advance_the_cursor() {
+        let db = Store::open(Path::new(":memory:")).unwrap();
+        let start = "* OK ready\r\nR1 OK\r\n* 100000 EXISTS\r\n* OK [UIDVALIDITY 5] ok\r\nR2 OK\r\n* SEARCH 100001\r\nR3 OK\r\n";
+        let mut s = Script::new(&format!(
+            "{start}* 100000 FETCH (UID 100001 FLAGS () BODY[]<0> {{123}}\r\npartial"
+        ));
+        assert!(account().imap_session(&mut s, &db, false).is_err());
+        assert!(s.log().contains("R3 UID SEARCH 99951:*"));
+        assert!(
+            db.setting("uid/imap.example.org/a@example.org/5")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(db.unread().unwrap(), 0);
+    }
+    #[test]
+    fn credentials_are_not_saved() {
+        let db = Store::open(Path::new(":memory:")).unwrap();
+        account().save(&db).unwrap();
+        let result = Account::load(&db).unwrap();
+        assert_eq!(result.email, account().email);
+        assert!(result.password.is_empty());
+        assert!(db.setting("password").unwrap().is_empty());
     }
     #[test]
     fn smtp_delivers_only_after_auth() {

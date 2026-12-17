@@ -49,8 +49,8 @@ impl Store {
             return Err("Perfil de una versión posterior".into());
         }
         if version == 0 {
-            db.write(||{
-            for sql in [
+            db.write(|| {
+                for sql in [
                 "CREATE TABLE mail(id INTEGER PRIMARY KEY AUTOINCREMENT,hash BLOB UNIQUE NOT NULL,
                    folder TEXT NOT NULL, sender TEXT, recipient TEXT, subject TEXT, preview TEXT,
                    stamp INTEGER, seen INTEGER, star INTEGER, attached INTEGER, previous TEXT)",
@@ -63,9 +63,11 @@ impl Store {
                 "CREATE TRIGGER removed AFTER DELETE ON mail BEGIN DELETE FROM search WHERE rowid=old.id; END",
                 "CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
                 "PRAGMA user_version=1"
-            ]{ db.exec(sql,&[])?; }
-            Ok(())
-        })?;
+                ] {
+                    db.exec(sql,&[])?;
+                }
+                Ok(())
+            })?;
         }
         if version < 2 {
             db.write(|| {
@@ -79,7 +81,8 @@ impl Store {
                     let raw = db.query("SELECT raw FROM source WHERE id=?", &[Int(id)], |r| {
                         r.bytes(0)
                     })?;
-                    Self::index_files(&db, id, &mail::parse(&raw[0])?)?;
+                    let raw = raw.first().ok_or("Falta el mensaje en la base de datos")?;
+                    Self::index_files(&db, id, &mail::parse(raw)?)?;
                 }
                 db.exec("PRAGMA user_version=2", &[])?;
                 Ok(())
@@ -125,10 +128,25 @@ impl Store {
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        if self.0.exec("INSERT INTO mail(hash,folder,sender,recipient,subject,preview,stamp,seen,star,attached)
-            VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(hash) DO NOTHING",
-            &[Bytes(hash.as_bytes()),Text(folder),Text(&m.sender),Text(&recipient),Text(&m.subject),Text(&preview),
-              Int(m.date),Int(i64::from(m.read || folder!="inbox")),Int(m.starred.into()),Int((!m.files.is_empty()).into())])?==0 {return Ok(None)}
+        let added=self.0.exec(
+            "INSERT INTO mail(hash,folder,sender,recipient,subject,preview,stamp,seen,star,attached)
+             VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(hash) DO NOTHING",
+            &[
+                Bytes(hash.as_bytes()),
+                Text(folder),
+                Text(&m.sender),
+                Text(&recipient),
+                Text(&m.subject),
+                Text(&preview),
+                Int(m.date),
+                Int(i64::from(m.read || folder!="inbox")),
+                Int(m.starred.into()),
+                Int((!m.files.is_empty()).into()),
+            ],
+        )?;
+        if added == 0 {
+            return Ok(None);
+        }
         let id = self.0.last_id();
         self.0
             .exec("INSERT INTO source VALUES(?,?)", &[Int(id), Bytes(raw)])?;
