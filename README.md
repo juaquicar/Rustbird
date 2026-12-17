@@ -1,6 +1,6 @@
 # Rustbird para Ubuntu
 
-Rustbird 0.2.0 es un cliente de correo experimental con núcleo en Rust y una
+Rustbird 0.2.1 es un cliente de correo experimental con núcleo en Rust y una
 interfaz de escritorio Qt Widgets en C++. Al abrirlo se usa un perfil persistente.
 Puedes importar correo local, conectar varias cuentas y trabajar con adjuntos,
 contactos, calendarios, tareas y fuentes RSS o Atom.
@@ -31,7 +31,7 @@ Elige una sola modalidad. Para instalar en todo el equipo con APT, desde la raí
 del repositorio y con el paquete ya compilado para Ubuntu amd64, ejecuta
 
 ~~~sh
-sudo apt install ./dist/rustbird_0.2.0_amd64.deb
+sudo apt install ./dist/rustbird_0.2.1_amd64.deb
 ~~~
 
 Si las bibliotecas ya están instaladas, puedes instalar solo para tu usuario
@@ -54,6 +54,10 @@ como opción para enlaces mailto sin cambiar el cliente predeterminado.
 * **Añadir cuenta** crea un buzón independiente. El botón con el nombre de la
   cuenta cambia de buzón. Cada uno tiene sus propios contactos, agenda, fuentes,
   firma, filtros y búsquedas. Al abrir se recupera la última cuenta activa.
+  El menú de la cuenta permite elegir el color del icono. Para elegir la carpeta
+  inicial, selecciónala y usa **Menú → Carpetas → Abrir aquí al iniciar la cuenta**.
+  Se recuerda la ordenación de cada carpeta. Las conversaciones se abren en
+  orden cronológico hasta que elijas otro orden.
 * **Recibir** descarga hasta 50 mensajes de una vez. La primera consulta trae
   los más recientes. Usa **Recibir mensajes anteriores** para retroceder.
   **Carpetas del servidor IMAP** descubre buzones. Elige uno y pulsa **F5**
@@ -101,12 +105,20 @@ las raíces del sistema. POP3 requiere UIDL y deja el correo en el servidor.
 | Guardar, editar o abrir una consulta | Estrella del buscador |
 | Redactar, responder o responder a todos | Ctrl+N, Ctrl+R o Ctrl+Mayús+R |
 | Imprimir el mensaje en texto | Ctrl+P |
+| Código fuente del mensaje, hasta 1 MiB | Ctrl+U |
+| Desplegar o contraer todas las carpetas | Menú → Carpetas |
+| Marcar leídas una carpeta y sus subcarpetas | Clic derecho en el árbol de carpetas |
 | Recibir o importar un archivo | F5 o Ctrl+O |
 | Ocultar o mostrar las carpetas | F9 |
 | Ampliar, reducir o restablecer | Ctrl++, Ctrl+- o Ctrl+0 |
 | Vista vertical o clásica | Botón de disposición junto al filtro rápido |
 | Etiquetar, mover o marcar varios | Ctrl o Mayús y clic derecho en la lista |
 | Conversación, HTML pasivo o exportación EML | Menú de acciones del mensaje |
+
+La barra inferior indica el total y los mensajes sin leer de la carpeta sin
+filtros. Al seleccionar varios muestra el tamaño de la selección. Cuando Qt
+detecta una bandeja del sistema, el menú permite activar un icono para restaurar
+la ventana, redactar, recibir y salir.
 
 La vista previa muestra texto. **Ver con formato HTML** admite formato básico y
 descarta imágenes, enlaces activos y contenido externo. El límite de HTML es
@@ -121,6 +133,7 @@ EML completo en una ruta nueva. Las fechas del correo se muestran en hora local.
 | `texto:"costa norte"` | Frase en el cuerpo |
 | `de:ines \| de:pablo -asunto:enero` | Cualquiera de los remitentes salvo asuntos con enero |
 | `para:alex es:pendiente con:adjunto` | Destinatario, sin leer y con adjunto |
+| `sin:etiqueta` o `con:etiqueta` | Mensajes sin etiquetas o con alguna etiqueta |
 | `es:destacado sin:adjunto` | Destacados sin adjuntos |
 | `etiqueta:trabajo -etiqueta:"por hacer"` | Trabajo sin la etiqueta Por hacer |
 
@@ -191,7 +204,7 @@ scripts/bench.sh
 scripts/package.sh
 ~~~
 
-El empaquetado usa dpkg-shlibdeps y genera **dist/rustbird_0.2.0_amd64.deb**.
+El empaquetado usa dpkg-shlibdeps y genera **dist/rustbird_0.2.1_amd64.deb**.
 Los artefactos de dist quedan fuera de Git. La prueba opcional
 **scripts/test-upgrade.sh** usa el paquete 0.1.0 de dist y el binario actual
 para comparar los datos de un perfil temporal antes y después de migrar.
@@ -204,11 +217,11 @@ el arranque del proceso.
 
 | Operación | Tiempo | Pico de memoria residente |
 | --- | ---: | ---: |
-| Importación e indexación | 0,38 s | 28,6 MiB |
-| Consulta por dos términos | < 0,01 s | 25,1 MiB |
-| Apertura y captura PNG con Qt sin pantalla | 0,07 s | 54,7 MiB |
+| Importación e indexación | 0,38 s | 28,8 MiB |
+| Consulta por dos términos | 0,01 s | 24,8 MiB |
+| Apertura y captura PNG con Qt sin pantalla | 0,07 s | 55,3 MiB |
 
-Ejecutable de 3.281.232 bytes, sin las bibliotecas compartidas del sistema.
+Ejecutable de 3.306.624 bytes, sin las bibliotecas compartidas del sistema.
 La base ocupó 28.274.688 bytes. Estas mediciones no incluyen adjuntos grandes,
 latencia de red ni una comparación directa con Betterbird.
 

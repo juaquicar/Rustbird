@@ -49,6 +49,28 @@ static void testReading(QWidget *w) {
     assert(bulk["target"] == "local-team" && bulk["ids"].toArray().size() == 2);
     auto tree = w->findChild<QTreeWidget *>("folders");
     auto team = tree->topLevelItem(0)->child(0);
+    auto options = control(w, "Menú de Rustbird")->menu();
+    QMenu *folderOptions = nullptr;
+    for (auto action : options->actions())
+        if (action->text() == "Carpetas")
+            folderOptions = action->menu();
+    assert(folderOptions && folderOptions->actions().size() == 3);
+    folderOptions->actions().last()->trigger();
+    assert(!tree->topLevelItem(0)->isExpanded());
+    folderOptions->actions().at(1)->trigger();
+    assert(tree->topLevelItem(0)->isExpanded());
+    folderOptions->actions().first()->trigger();
+    assert(event()["cmd"] == "set-startup");
+    auto account = w->findChild<QPushButton *>("account");
+    auto colors = account->menu()->actions().at(1)->menu();
+    assert(colors && colors->title() == "Color de la cuenta");
+    colors->actions().at(1)->trigger();
+    assert(event()["color"] == "#c23b3b");
+    QTimer::singleShot(0, [] {
+        auto dlg = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+        dlg->button(QMessageBox::Cancel)->click();
+    });
+    assert(call("confirm-read", {{"path", "Trabajo"}})["ok"] == false);
     for (int i = 0; i < 2; ++i) {
         tree->setCurrentItem(team);
         assert(event()["key"] == "local-team");
@@ -146,6 +168,18 @@ int main() {
         0, [] { button(QApplication::activeModalWidget(), "Volver a Borradores")->click(); });
     assert(call("resolve")["accepted"] == false);
     testReading(w);
+    QTimer::singleShot(0, [] {
+        auto dlg = QApplication::activeModalWidget();
+        auto raw = dlg->findChild<QPlainTextEdit *>();
+        assert(raw->isReadOnly() && raw->toPlainText().contains("<b>texto</b>"));
+        button(dlg, "Cerrar")->click();
+    });
+    call("source", {{"source", "Subject: Test\n\n<b>texto</b>"}, {"truncated", true}});
+    auto sort = control(w, "Ordenar por")->menu();
+    sort->actions().at(1)->trigger();
+    assert(event()["order"] == "oldest");
+    call("list", {{"key", "sent"}, {"sort", "sender"}});
+    assert(sort->actions().at(2)->isChecked());
     QTimer::singleShot(0, [] {
         auto dlg = QApplication::activeModalWidget();
         auto boxes = dlg->findChildren<QComboBox *>();

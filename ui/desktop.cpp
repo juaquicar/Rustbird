@@ -224,6 +224,49 @@ class Composer : public QDialog {
 
 class Window : public QWidget {
     QQueue<Obj> events;
+    QMenu *sorting = new QMenu(this);
+    QAction *startup = nullptr;
+    QMenu *colors = new QMenu("Color de la cuenta", this);
+    QSystemTrayIcon *tray = new QSystemTrayIcon(this);
+    QString summary;
+    void reveal() {
+        setWindowState(windowState() & ~Qt::WindowMinimized);
+        show();
+        raise();
+        activateWindow();
+    }
+    void trayOptions(QMenu *options) {
+        if (!QSystemTrayIcon::isSystemTrayAvailable())
+            return;
+        auto area = options->addAction("Mostrar icono de Rustbird en la bandeja");
+        area->setCheckable(true);
+        area->setChecked(prefs.value("tray", false).toBool());
+        auto actions = new QMenu(this);
+        actions->addAction("Mostrar Rustbird", this, [this] { reveal(); });
+        actions->addAction("Redactar", this, [this] {
+            reveal();
+            notify("compose");
+        });
+        actions->addAction("Recibir", this, [this] {
+            reveal();
+            notify("sync");
+        });
+        actions->addSeparator();
+        actions->addAction("Salir", this, [this] { notify("close"); });
+        tray->setIcon(windowIcon());
+        tray->setContextMenu(actions);
+        tray->setVisible(area->isChecked());
+        connect(area, &QAction::toggled, this, [this](bool on) {
+            prefs.setValue("tray", on);
+            tray->setVisible(on);
+        });
+        connect(tray, &QSystemTrayIcon::activated, this,
+                [this](QSystemTrayIcon::ActivationReason reason) {
+                    if (reason == QSystemTrayIcon::Trigger ||
+                        reason == QSystemTrayIcon::DoubleClick)
+                        reveal();
+                });
+    }
     QLabel *title = label({}, "title"), *page = label({}, "muted");
     QLabel *subject = label({}, "subject"), *name = label({}, "name"), *date = label({}, "muted");
     QLabel *address = label({}, "muted"), *avatar = label({}, "avatar"),
@@ -314,6 +357,7 @@ class Window : public QWidget {
                         auto child =
                             node ? new QTreeWidgetItem(node) : new QTreeWidgetItem(folders);
                         child->setText(0, part.trimmed());
+                        child->setData(0, Qt::UserRole + 1, path);
                         child->setIcon(0, icon("folder"));
                         child->setToolTip(0, path.toHtmlEscaped());
                         nodes.insert(path, child);
@@ -488,6 +532,13 @@ class Window : public QWidget {
         options->addAction("Vista clásica con filas", this, [this] { layoutMode(true); });
         options->addAction("Mostrar u ocultar carpetas", this, [this] { toggleFolders(); });
         options->addSeparator();
+        auto folderActions = options->addMenu("Carpetas");
+        startup = folderActions->addAction("Abrir aquí al iniciar la cuenta", this,
+                                           [this] { notify("set-startup"); });
+        startup->setCheckable(true);
+        folderActions->addAction("Desplegar todas", this->folders, &QTreeWidget::expandAll);
+        folderActions->addAction("Contraer todas", this->folders, &QTreeWidget::collapseAll);
+        trayOptions(options);
         action("Opciones de correo…", "delivery");
         action("Búsquedas guardadas…", "saved");
         action("Filtros de mensajes…", "rules");
@@ -549,6 +600,20 @@ class Window : public QWidget {
         folders->setObjectName("folders");
         folders->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         folders->setMinimumHeight(56);
+        folders->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(folders, &QTreeWidget::customContextMenuRequested, this, [this](QPoint p) {
+            auto node = folders->itemAt(p);
+            if (!node)
+                return;
+            auto path = node->data(0, Qt::UserRole + 1).toString();
+            QMenu context(this);
+            context.addAction("Marcar carpeta y subcarpetas como leídas…", this, [this, path] {
+                events.enqueue({{"cmd", "read-subtree"}, {"path", path}});
+            });
+            context.addAction("Desplegar todas", this->folders, &QTreeWidget::expandAll);
+            context.addAction("Contraer todas", this->folders, &QTreeWidget::collapseAll);
+            context.exec(folders->viewport()->mapToGlobal(p));
+        });
         connect(folders, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem *item) {
             if (!item)
                 return;
@@ -607,7 +672,6 @@ class Window : public QWidget {
         connect(filters, &QPushButton::clicked, this, [this](bool on) { quick->setVisible(on); });
         connect(layoutToggle, &QPushButton::clicked, this, [this] { layoutMode(!classic); });
         auto sort = button({}, "sort", "menu", "Ordenar por");
-        auto sorting = new QMenu(sort);
         auto group = new QActionGroup(sorting);
         for (auto pair : QList<QPair<QString, QString>>{{"recent", "Más recientes"},
                                                         {"oldest", "Más antiguos"},
@@ -618,6 +682,7 @@ class Window : public QWidget {
             auto a = sorting->addAction(pair.second);
             group->addAction(a);
             a->setCheckable(true);
+            a->setData(pair.first);
             a->setChecked(pair.first == "recent");
             connect(a, &QAction::triggered, this,
                     [this, pair] { events.enqueue({{"cmd", "sort"}, {"order", pair.first}}); });
@@ -666,6 +731,10 @@ class Window : public QWidget {
                 events.enqueue(
                     {{"cmd", "select"}, {"id", item->data(Qt::UserRole).toJsonObject()["id"]}});
         };
+        connect(list, &QListWidget::itemSelectionChanged, this, [this] {
+            int n = list->selectedItems().size();
+            statusCount->setText(n > 1 ? QString("%1 seleccionados").arg(n) : summary);
+        });
         connect(list, &QListWidget::itemClicked, this, select);
         connect(list, &QListWidget::currentItemChanged, this,
                 [this, select](QListWidgetItem *item) {
@@ -711,6 +780,7 @@ class Window : public QWidget {
         pushFlags =
             extra->addAction("Enviar marcas a IMAP…", this, [this] { notify("push-flags"); });
         extra->addSeparator();
+        extra->addAction("Ver código fuente    Ctrl+U", this, [this] { notify("source"); });
         extra->addAction("Imprimir…    Ctrl+P", this, [this] { notify("print"); });
         extra->addAction("Guardar como EML…", this, [this] { notify("export"); });
         more->setMenu(extra);
@@ -801,6 +871,21 @@ class Window : public QWidget {
         logo.loadFromData(svg, "SVG");
         setWindowIcon(QIcon(logo));
         baseStyle = str(init, "style");
+        auto group = new QActionGroup(colors);
+        int colorIndex = -1;
+        for (auto name :
+             QStringList{"Predeterminado", "Rojo", "Naranja", "Verde", "Azul", "Violeta"}) {
+            auto value = tagColors.value(colorIndex);
+            auto option =
+                colors->addAction(colorIndex < 0 ? icon("user") : tagIcon(colorIndex), name);
+            option->setCheckable(true);
+            option->setData(value);
+            group->addAction(option);
+            connect(option, &QAction::triggered, this, [this, value] {
+                events.enqueue({{"cmd", "account-color"}, {"color", value}});
+            });
+            ++colorIndex;
+        }
         for (auto tag : init["tags"].toArray()) {
             int pos = tags->actions().size();
             auto action = tags->addAction(tagIcon(pos), tag.toString());
@@ -842,6 +927,7 @@ class Window : public QWidget {
         shortcut("Ctrl+=", [this] { adjustZoom(zoom + 10); });
         shortcut("Ctrl+-", [this] { adjustZoom(zoom - 10); });
         shortcut("Ctrl+0", [this] { adjustZoom(100); });
+        shortcut("Ctrl+U", [this] { notify("source"); });
         shortcut("Ctrl+P", [this] { notify("print"); });
         shortcut("Ctrl+Shift+R", [this] { notify("reply-all"); });
         shortcut("F9", [this] { toggleFolders(); });
@@ -880,6 +966,16 @@ class Window : public QWidget {
         QString key = str(o, "key");
         populateFolders(o["folders"].toArray(), key);
         auto caption = str(o, "account");
+        auto color = str(o, "color");
+        for (auto action : sorting->actions())
+            action->setChecked(action->data().toString() == o["sort"].toString("recent"));
+        for (auto action : colors->actions())
+            action->setChecked(action->data().toString() == color);
+        accountMenu->setIcon(icon("user", tagColors.contains(color) ? color : "#51627e"));
+        startup->setChecked(str(o, "startup") == key);
+        startup->setEnabled(!key.startsWith("thread-"));
+        tray->setToolTip(str(o, "count").isEmpty() ? "Rustbird"
+                                                   : "Rustbird · " + str(o, "count") + " sin leer");
         accountMenu->setText("  " +
                              QFontMetrics(accountMenu->font())
                                  .elidedText(caption, Qt::ElideMiddle, foldersPane->width() - 90));
@@ -895,9 +991,11 @@ class Window : public QWidget {
                     [this, id] { events.enqueue({{"cmd", "switch"}, {"profile", id}}); });
         }
         accounts->addSeparator();
+        accounts->addMenu(colors);
         accounts->addAction("Configurar cuenta…", this, [this] { notify("settings"); });
         accounts->addAction("Añadir cuenta…", this, [this] { notify("add-account"); });
-        statusCount->setText(str(o, "summary"));
+        summary = str(o, "summary");
+        statusCount->setText(summary);
         title->setToolTip(str(o, "title").toHtmlEscaped());
         title->setText(QFontMetrics(title->font())
                            .elidedText(str(o, "title"), Qt::ElideRight, qMax(168, title->width())));
@@ -1185,7 +1283,38 @@ extern "C" const char *rustbird_ui(const char *command, const char *input) {
         answer = win->settings(o);
     else if (cmd == "contacts")
         answer = contactsDialog(win.get(), o);
-    else if (cmd == "resolve") {
+    else if (cmd == "source") {
+        QDialog dlg(win.get());
+        dlg.setWindowTitle("Código fuente · Rustbird");
+        dlg.resize(870, 620);
+        auto col = boxLayout<Col>(&dlg, 16, 16, 10);
+        auto title = label(str(o, "subject"), "title");
+        title->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        col->addWidget(title);
+        if (o["truncated"].toBool())
+            col->addWidget(
+                label("Primer MiB del mensaje. Guarda el EML para obtener el original completo.",
+                      "notice"));
+        auto raw = new QPlainTextEdit;
+        raw->setReadOnly(true);
+        raw->setStyleSheet("font-family:monospace");
+        raw->setLineWrapMode(QPlainTextEdit::NoWrap);
+        raw->setPlainText(str(o, "source"));
+        col->addWidget(raw, 1);
+        auto close = button("Cerrar", {}, "chip");
+        col->addWidget(close, 0, Qt::AlignRight);
+        QObject::connect(close, &QPushButton::clicked, &dlg, &QDialog::reject);
+        dlg.exec();
+    } else if (cmd == "confirm-read") {
+        QMessageBox box(QMessageBox::Question, "Marcar como leídos", "",
+                        QMessageBox::Yes | QMessageBox::Cancel, win.get());
+        box.setTextFormat(Qt::PlainText);
+        box.setText("¿Marcar como leídos todos los mensajes de esta carpeta y sus subcarpetas en "
+                    "este equipo?\n\n" +
+                    str(o, "path"));
+        box.setDefaultButton(QMessageBox::Cancel);
+        answer["ok"] = box.exec() == QMessageBox::Yes;
+    } else if (cmd == "resolve") {
         QMessageBox box(QMessageBox::Question, "Revisar entrega", "", QMessageBox::NoButton,
                         win.get());
         box.setTextFormat(Qt::PlainText);

@@ -1,4 +1,4 @@
-# Estado de compatibilidad de Rustbird 0.2.0
+# Estado de compatibilidad de Rustbird 0.2.1
 
 El objetivo es cubrir los flujos de trabajo de Thunderbird y Betterbird en
 Ubuntu. Las referencias son la [tabla de funciones de Betterbird](https://www.betterbird.eu/#featuretable),
@@ -10,9 +10,9 @@ sido revisado.
 
 | Área | Funciones disponibles | Trabajo pendiente |
 | --- | --- | --- |
-| Perfiles | Buzones separados, cambio de cuenta, reapertura de la activa, copia previa del perfil 0.1.0 | Identidades múltiples, cambio de dirección, buzones unificados y asistente automático |
+| Perfiles | Buzones separados, cambio de cuenta, color y carpeta de inicio por cuenta, reapertura de la activa, copia previa del perfil 0.1.0 | Identidades múltiples, cambio de dirección, buzones unificados y asistente automático |
 | Migración | Copias de Mail e ImapMail, mbox, .sbd, EML, Maildir, marcas de lectura y destacado | Preferencias, identidades, etiquetas, filtros y otros datos del perfil |
-| Presentación | Tarjetas verticales y filas clásicas, tres paneles, zoom, escala de pantalla, atajos, ordenación, selección múltiple | Pestañas, temas, disposición ancha, diseño personalizable, orden secundario |
+| Presentación | Tarjetas verticales y filas clásicas, tres paneles, zoom, escala de pantalla, atajos, orden por carpeta, totales, selección múltiple y contraer o desplegar el árbol | Pestañas, temas, disposición ancha, diseño personalizable, orden secundario |
 | Conversaciones | Vista entre carpetas por Message-ID, In-Reply-To y último References | Hilos editables, invertidos y plegables en la lista, indicadores de profundidad |
 | Búsqueda | FTS5, prefijos, frases, campos, exclusiones, alternativas, etiquetas y consultas guardadas | Expresiones regulares, grupos anidados, consultas entre cuentas, índice de adjuntos |
 | Reglas | Entrada local por orden de prioridad con coincidencia literal, mover, leer y destacar | Condiciones compuestas, ejecución sobre históricos y salientes, antispam adaptativo |
@@ -21,17 +21,37 @@ sido revisado.
 | Autenticación | Contraseña o token XOAUTH2 aportado manualmente durante la sesión | Autorización en navegador, renovación de tokens, almacén de credenciales del sistema y pruebas en proveedores externos |
 | Redacción | Texto, formato básico, listas, firma, adjuntos, Para, Cc, Cco, contactos, borrador, responder a todos y reenviar | Plantillas, diccionarios, autoguardado periódico, edición avanzada de cabeceras e imágenes |
 | Envío | SMTP con TLS o STARTTLS, confirmación, Salida manual, recuperación de intentos interrumpidos y copia local | Envío programado, procesamiento por lotes y gestión de acuses |
-| Lectura | MIME, texto, HTML pasivo bajo petición, impresión de texto, guardar adjuntos o EML | Formato HTML avanzado, imágenes incrustadas, codificación manual y previsualización de adjuntos |
+| Lectura | MIME, fuente del mensaje, texto, HTML pasivo bajo petición, impresión de texto, guardar adjuntos o EML | Formato HTML avanzado, imágenes incrustadas, codificación manual y previsualización de adjuntos |
 | Privacidad | TLS verificado, credenciales de sesión, bloqueo de recursos en el visor | Cifrado en reposo, OpenPGP, S/MIME, gestión de certificados y claves |
 | Contactos | Libreta local, vCard, alta desde el lector y autocompletado | CardDAV, LDAP, listas de distribución y más propiedades de contacto |
 | Agenda | Calendario mensual, eventos y tareas locales, importación y exportación ICS de entradas individuales | CalDAV, recurrencias, avisos, disponibilidad e invitaciones |
 | Fuentes | Suscripciones RSS y Atom por HTTPS, descarga manual y búsqueda local | Actualización periódica, importación y exportación OPML y detección de fuentes |
-| Ubuntu | Paquete Debian, instalación por usuario, menú, mailto, impresión, revisión periódica y avisos opcionales | Bandeja del sistema, integración completa con el escritorio y accesibilidad verificada con lector de pantalla |
+| Ubuntu | Paquete Debian, instalación por usuario, menú, mailto, impresión, revisión periódica, avisos e icono opcional de bandeja si el entorno lo ofrece | Minimización a bandeja, integración completa con el escritorio y accesibilidad verificada con lector de pantalla |
 | Otros servicios | Sin implementar | NNTP, chat, Movemail, Exchange y compatibilidad con extensiones de Thunderbird |
+
+## Comparación con la serie 153
+
+El [listado de referencia de Betterbird Project](https://github.com/Betterbird/thunderbird-patches/blob/cc4386c89dc4740c535e52e221e044ca31af5fc7/153/series)
+se fija a la revisión **cc4386c**. El script **scripts/patch-index.py** comprueba
+el SHA-256 del listado y excluye líneas vacías y comentadas. Produce 380 filas
+de seguimiento, con 97 de funciones, 76 de correcciones, 158 de cambios tomados
+de otras revisiones, 20 de marca y 29 diversas. Varias filas pueden pertenecer a
+una misma función o a plataformas distintas de Ubuntu. Estas cifras no miden
+la cobertura de Thunderbird ni la de Betterbird.
+
+~~~sh
+mkdir -p dist
+scripts/patch-index.py > dist/Betterbird-153.tsv
+~~~
+
+El inventario enlaza cada fila a su referencia y comprueba la existencia de
+pruebas relacionadas con ocho entradas. Toda equivalencia completa queda
+pendiente de validación explícita. Para trabajar sin red se puede pasar al script
+una copia local del listado como único argumento.
 
 ## Verificación realizada
 
-* **Rust** cuenta con 84 pruebas en esta revisión. Cubren MIME, Cco, vCard,
+* **Rust** cuenta con 86 pruebas en esta revisión. Cubren MIME, Cco, vCard,
   agenda, importación de perfiles, deduplicación, búsqueda, reglas, etiquetas,
   conversaciones, cuentas, Salida y protocolos. Se prueban ciclos entre
   mensajes, cambios de UIDVALIDITY, errores de certificado y cortes de red.

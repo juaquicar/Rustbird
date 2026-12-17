@@ -199,4 +199,7 @@ fn tags_filter_combine_and_rollback_on_error() {
     db.set_tag(&[1], 1, false).unwrap();
     assert_eq!(db.list("all", "tag:\"por hacer\"", 0).unwrap()[0].tags, 8);
     assert!(db.set_tag(&[2], 5, true).is_err());
+    assert_eq!(db.list("all", "con:etiqueta", 0).unwrap().len(), 2);
+    assert_eq!(db.list("all", "sin:etiqueta", 0).unwrap().len(), 5);
+    assert_eq!(db.list("all", "-sin:etiqueta", 0).unwrap().len(), 2);
 }

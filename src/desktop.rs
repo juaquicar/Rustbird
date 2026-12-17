@@ -104,7 +104,6 @@ struct App {
     profiles: Option<Profiles>,
     profile_id: i64,
     global: bool,
-    sort: String,
     session: Option<Account>,
     folder: String,
     query: String,
@@ -160,18 +159,35 @@ impl App {
         );
         Ok(())
     }
+    fn sort_key(&self) -> String {
+        let name = if self.global {
+            "all"
+        } else if self.folder.starts_with("thread-") {
+            "thread"
+        } else {
+            &self.folder
+        };
+        format!("sort/{name}")
+    }
     fn refresh(&mut self, preferred: Option<i64>) -> Result<()> {
         let folder = if self.global {
             "all"
         } else {
             self.folder.as_str()
         };
-        let mut rows = self
-            .db
-            .ordered(folder, &self.query, self.page, &self.sort)?;
+        let mut sort = self.db.setting(&self.sort_key())?;
+        if sort.is_empty() {
+            sort = if folder.starts_with("thread-") {
+                "oldest"
+            } else {
+                "recent"
+            }
+            .into();
+        }
+        let mut rows = self.db.ordered(folder, &self.query, self.page, &sort)?;
         if rows.is_empty() && self.page > 0 {
             self.page = 0;
-            rows = self.db.ordered(folder, &self.query, 0, &self.sort)?;
+            rows = self.db.ordered(folder, &self.query, 0, &sort)?;
         }
         let more = rows.len() > PAGE as usize;
         rows.truncate(PAGE as usize);
@@ -201,6 +217,12 @@ impl App {
                    "read":i.read,"star":i.starred,"file":i.attached,"tags":i.tags})
         }).collect();
         let count = self.db.unread()?;
+        let stats = if self.query.is_empty() && !folder.starts_with("thread-") {
+            let (total, unread) = self.db.folder_stats(folder)?;
+            format!("{total} mensajes  ·  {unread} sin leer")
+        } else {
+            format!("{count} sin leer en Recibidos")
+        };
         let addr = self.db.setting("email")?;
         let account = if self.demo {
             "Demo · sin conexión"
@@ -258,7 +280,8 @@ impl App {
         ui(
             "list",
             json!({"title":title,"folders":folders,"key":folder,"rows":items,"account":account,"accounts":accounts,"active":self.profile_id,
-            "summary":format!("{account}    ·    {count} sin leer en Recibidos"),
+            "summary":format!("{account}    ·    {stats}"),
+            "color":self.db.setting("account_color")?,"startup":self.db.startup_folder(&FOLDERS)?,"sort":sort,
             "count":if count==0{String::new()}else{count.to_string()},"prev":self.page>0,"next":more,"page":page,
             "selected":selected.map(|i|i.id),"keep":preferred.is_some(),"empty":empty,"hint":hint,
             "import":inbox,"setup":inbox && addr.is_empty() && !self.demo}),
@@ -323,7 +346,7 @@ impl App {
         self.path = path;
         self.profile_id = id;
         self.schedule()?;
-        self.folder = "inbox".into();
+        self.folder = self.db.startup_folder(&FOLDERS)?;
         self.global = false;
         self.page = 0;
         self.query.clear();
@@ -618,8 +641,45 @@ impl App {
                 self.query = q.to_lowercase();
                 self.page = 0;
             }
+            "set-startup" => {
+                let folder = if self.global {
+                    "all"
+                } else {
+                    self.folder.as_str()
+                };
+                if folder.starts_with("thread-") {
+                    return Err("Selecciona una carpeta fuera de la conversación".into());
+                }
+                self.db.configure(&[("startup_folder", folder)])?;
+                keep = self.selected.as_ref().map(|m| m.id);
+                status("Carpeta de inicio guardada para esta cuenta");
+            }
+            "read-subtree" => {
+                let path = text(&v, "path");
+                if ui("confirm-read", json!({"path":path}))["ok"] != true {
+                    return Ok(true);
+                }
+                let count = self.db.read_subtree(path)?;
+                keep = self.selected.as_ref().map(|m| m.id);
+                status(&format!(
+                    "{count} mensajes marcados como leídos en este equipo"
+                ));
+            }
+            "account-color" => {
+                let color = text(&v, "color");
+                if !color.is_empty()
+                    && !(color.len() == 7
+                        && color.starts_with('#')
+                        && color.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit))
+                {
+                    return Err("Color no válido".into());
+                }
+                self.db.configure(&[("account_color", color)])?;
+                keep = self.selected.as_ref().map(|m| m.id);
+            }
             "sort" => {
-                self.sort = text(&v, "order").into();
+                self.db
+                    .configure(&[(&self.sort_key(), text(&v, "order"))])?;
                 self.page = 0;
             }
             "feeds" => {
@@ -796,6 +856,18 @@ impl App {
                 {
                     self.db.action(id, "read")?;
                 }
+            }
+            "source" => {
+                if let Some(item) = &self.selected {
+                    let bytes = self.db.raw(item.id)?;
+                    let end = bytes.len().min(1024 * 1024);
+                    let source = String::from_utf8_lossy(&bytes[..end]);
+                    ui(
+                        "source",
+                        json!({"subject":item.subject,"source":source,"truncated":bytes.len()>end}),
+                    );
+                }
+                return Ok(true);
             }
             "print" => {
                 if let Some(item) = &self.selected {
@@ -987,7 +1059,6 @@ pub fn run(
         profiles,
         profile_id: 0,
         global: false,
-        sort: "recent".into(),
         session: None,
         folder: "inbox".into(),
         query: String::new(),
@@ -1003,6 +1074,7 @@ pub fn run(
         .transpose()?
         .unwrap_or(0);
     if id == 0 {
+        app.folder = app.db.startup_folder(&FOLDERS)?;
         app.refresh(None)?;
     } else if let Err(e) = app.switch(id) {
         app.refresh(None)?;

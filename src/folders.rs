@@ -115,3 +115,81 @@ fn separate_imports_and_duplicate_display_names() -> Result<()> {
     assert!(db.wire_name("second", &folders[2].0).is_err());
     Ok(())
 }
+
+impl Store {
+    /// Count all and unread items in a physical folder without loading bodies.
+    pub fn folder_stats(&self, folder: &str) -> Result<(i64, i64)> {
+        let condition = match folder {
+            "starred" => "star=1 AND folder!='trash'",
+            "all" => "folder!='trash'",
+            "outbox" => "folder IN ('outbox','sending')",
+            _ => "folder=?",
+        };
+        let mut args = Vec::new();
+        if condition == "folder=?" {
+            args.push(Text(folder))
+        }
+        let sql = format!("SELECT count(*),coalesce(sum(1-seen),0) FROM mail WHERE {condition}");
+        Ok(self
+            .connection()
+            .query(&sql, &args, |r| (r.int(0), r.int(1)))?[0])
+    }
+
+    /// The caller passes a display path, including virtual parents. instr
+    /// makes literal percent, underscore and accents safe in folder names.
+    pub fn read_subtree(&self, name: &str) -> Result<i32> {
+        if name.is_empty() {
+            return Err("Carpeta desconocida".into());
+        }
+        self.connection().exec(
+            "UPDATE mail SET seen=1 WHERE seen=0 AND folder IN
+                (SELECT key FROM local_folders WHERE name=? OR instr(name,?||'/')=1)",
+            &[Text(name), Text(name)],
+        )
+    }
+    pub fn startup_folder(&self, standard: &[(&str, &str)]) -> Result<String> {
+        let id = self.setting("startup_folder")?;
+        if standard.iter().any(|(key, _)| *key == id)
+            || (id.starts_with("local-") && self.folders()?.iter().any(|(key, _)| *key == id))
+        {
+            Ok(id)
+        } else {
+            Ok("inbox".into())
+        }
+    }
+}
+#[test]
+fn parent_counts_and_mark_read_use_literal_folder_paths() -> Result<()> {
+    let db = Store::open(std::path::Path::new(":memory:"))?;
+    let mut keys = vec![];
+    for folder in ["A%_", "A%_/Hijo", "A%_/Hijo/Otro", "A%_B", "Abc/Hijo"] {
+        let key = db.ensure_folder(folder)?;
+        db.receive_into(b"Subject: Unread\n\nPrimer correo", false, true, &key)?;
+        db.receive_into(b"Subject: Seen\n\nSegundo correo", true, false, &key)?;
+        keys.push(key);
+    }
+    assert_eq!(db.folder_stats("all")?, (10, 5));
+    assert_eq!(db.read_subtree("A%_")?, 3);
+    assert_eq!(db.folder_stats("starred")?, (5, 2));
+    assert_eq!(db.folder_stats(&keys[2])?, (2, 0));
+    assert_eq!(db.folder_stats(&keys[3])?, (2, 1));
+    assert_eq!(db.read_subtree("A%_")?, 0);
+    assert!(db.read_subtree("").is_err());
+    Ok(())
+}
+#[test]
+fn startup_folder_ignores_invalid_or_ephemeral_keys() -> Result<()> {
+    let db = Store::open(std::path::Path::new(":memory:"))?;
+    let folders = [("inbox", "Recibidos"), ("sent", "Enviados")];
+    let local = db.ensure_folder("Trabajo")?;
+    for (key, want) in [
+        ("thread-9", "inbox"),
+        ("local-unknown", "inbox"),
+        ("sent", "sent"),
+        (local.as_str(), local.as_str()),
+    ] {
+        db.configure(&[("startup_folder", key)])?;
+        assert_eq!(db.startup_folder(&folders)?, want);
+    }
+    Ok(())
+}

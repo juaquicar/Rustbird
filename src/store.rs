@@ -478,6 +478,14 @@ impl Store {
                 "con:adjunto" | "has:attachment" => Some(("attached", true)),
                 "sin:adjunto" => Some(("attached", false)),
                 "es:destacado" => Some(("star", true)),
+                "con:etiqueta" | "sin:etiqueta" => {
+                    sql.push_str(if (term == "con:etiqueta") != negative {
+                        " AND tags!=0"
+                    } else {
+                        " AND tags=0"
+                    });
+                    continue;
+                }
                 _ => None,
             };
             if let Some((field, on)) = flag {
