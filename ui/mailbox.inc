@@ -139,7 +139,8 @@ static Obj serverDialog(QWidget *parent, const Obj &o) {
         if (!create)
             col->addWidget(label(str(o, "folder")));
         if (rename || create) {
-            name.setPlaceholderText("Nombre de la carpeta de primer nivel");
+            name.setPlaceholderText(create ? "Nombre o ruta, por ejemplo Proyectos/Equipo"
+                                           : "Nuevo nombre dentro de la misma carpeta");
             col->addWidget(&name);
         } else {
             auto hint = label("Se actualizarán las marcas de lectura y destacados en ambos "

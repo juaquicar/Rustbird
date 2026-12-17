@@ -76,8 +76,8 @@ fn download_and_reconcile(
     older: bool,
 ) -> Result<(super::Report, Changes)> {
     imap::authenticate(io, account)?;
-    let report = imap::download(io, account, db, older, &folder)?;
-    let changes = reconcile_authenticated(io, account, db, folder)?;
+    let (report, validity) = imap::download(io, account, db, older, &folder)?;
+    let changes = reconcile_authenticated(io, account, db, folder, Some(validity))?;
     Ok((report, changes))
 }
 
@@ -318,7 +318,7 @@ fn reconcile(
 ) -> Result<Changes> {
     flags::init(db)?;
     imap::authenticate(io, account)?;
-    reconcile_authenticated(io, account, db, mailbox)
+    reconcile_authenticated(io, account, db, mailbox, None)
 }
 
 fn reconcile_authenticated(
@@ -326,9 +326,13 @@ fn reconcile_authenticated(
     account: &Account,
     db: &Store,
     mailbox: Mailbox,
+    expected: Option<u32>,
 ) -> Result<Changes> {
     let info = imap::imap(io, 2, &mailbox.select(true))?;
     let validity = imap::validity(&info)?.ok_or(flags::STALE)?;
+    if expected.is_some_and(|generation| generation != validity) {
+        return Err(flags::STALE.into());
+    }
     let folder = Folder {
         db,
         account,

@@ -18,7 +18,7 @@ static Obj deliveryDialog(QWidget *parent, const Obj &o) {
         hint->setMinimumHeight(52);
         col->addWidget(hint);
     };
-    explain("Se comprueba Recibidos con la cuenta activa y Rustbird abierto. Si no guardas las "
+    explain("Se comprueba Recibidos con Rustbird abierto. Si no guardas las "
             "credenciales, pulsa Recibir para identificarte.");
     QCheckBox idle("Recibir al instante con IMAP IDLE"),
         sync("Sincronizar lectura y destacados en ambos sentidos al recibir");
@@ -35,7 +35,24 @@ static Obj deliveryDialog(QWidget *parent, const Obj &o) {
     QCheckBox alerts("Mostrar un aviso de escritorio al recibir correo nuevo");
     alerts.setObjectName("alerts");
     alerts.setChecked(o["alerts"].toBool());
-    auto update = [&] { alerts.setEnabled(interval.currentIndex() > 0 || idle.isChecked()); };
+    QCheckBox parallel("Seguir recibiendo al cambiar de cuenta"),
+        all("Revisar también las demás carpetas IMAP periódicamente");
+    parallel.setObjectName("parallel");
+    all.setObjectName("all_folders");
+    parallel.setChecked(o["parallel"].toBool() && o["remember"].toBool());
+    all.setChecked(o["all_folders"].toBool());
+    if (!o["remember"].toBool())
+        parallel.setText("Recibir con otras cuentas abiertas · requiere el llavero");
+    all.setToolTip(
+        "Comprueba cada carpeta al intervalo elegido o cada cinco minutos si solo usas IDLE.");
+    col->addWidget(&parallel);
+    col->addWidget(&all);
+    auto update = [&] {
+        bool enabled = interval.currentIndex() > 0 || idle.isChecked();
+        alerts.setEnabled(enabled);
+        parallel.setEnabled(enabled && o["remember"].toBool());
+        all.setEnabled(enabled && o["imap"].toBool());
+    };
     update();
     QObject::connect(&interval, qOverload<int>(&QComboBox::currentIndexChanged), &d, update);
     QObject::connect(&idle, &QCheckBox::toggled, &d, update);
@@ -69,6 +86,8 @@ static Obj deliveryDialog(QWidget *parent, const Obj &o) {
     return {{"minutes", interval.currentData().toInt()},
             {"sent", destination.currentData().toString()},
             {"idle", idle.isChecked()},
+            {"parallel", parallel.isEnabled() && parallel.isChecked()},
+            {"all_folders", all.isEnabled() && all.isChecked()},
             {"bidirectional", sync.isChecked()},
             {"alerts", alerts.isChecked() && alerts.isEnabled()}};
 }
@@ -81,4 +100,40 @@ static void notifyNewMail() {
     m << QString("Rustbird") << uint(0) << QString("rustbird") << QString("Rustbird")
       << QString("Has recibido correo nuevo") << QStringList{} << QVariantMap{} << int(5000);
     QDBusConnection::sessionBus().send(m);
+}
+
+static Obj syncStatusDialog(QWidget *parent, const Obj &o) {
+    QDialog d(parent);
+    d.setWindowTitle("Estado de sincronización · Rustbird");
+    d.resize(740, 375);
+    auto col = boxLayout<Col>(&d, 20, 20, 10);
+    col->addWidget(label("Recepción por cuenta", "title"));
+    col->addWidget(
+        label("Activa la recepción simultánea en Opciones de correo de cada cuenta.", "muted"));
+    QTreeWidget list;
+    list.setHeaderLabels({"Cuenta", "Estado al abrir esta ventana"});
+    list.setRootIsDecorated(false);
+    list.setColumnWidth(0, 245);
+    for (auto raw : o["rows"].toArray()) {
+        auto item = raw.toObject();
+        auto row = new QTreeWidgetItem(&list, {str(item, "account"), str(item, "status")});
+        row->setData(0, Qt::UserRole, item["id"].toInt());
+        row->setToolTip(1, Qt::convertFromPlainText(str(item, "status")));
+    }
+    col->addWidget(&list, 1);
+    auto row = boxLayout<Row>(nullptr, 0, 0, 8);
+    auto cancel = button("Cerrar"), open = button("Abrir cuenta", {}, "primary");
+    row->addStretch();
+    row->addWidget(cancel);
+    row->addWidget(open);
+    col->addLayout(row);
+    open->setEnabled(false);
+    QObject::connect(&list, &QTreeWidget::currentItemChanged, &d,
+                     [&] { open->setEnabled(list.currentItem()); });
+    QObject::connect(&list, &QTreeWidget::itemActivated, &d, &QDialog::accept);
+    QObject::connect(cancel, &QPushButton::clicked, &d, &QDialog::reject);
+    QObject::connect(open, &QPushButton::clicked, &d, &QDialog::accept);
+    if (!d.exec() || !list.currentItem())
+        return {};
+    return {{"profile", list.currentItem()->data(0, Qt::UserRole).toInt()}};
 }

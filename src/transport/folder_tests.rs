@@ -25,7 +25,10 @@ fn create_encodes_utf7_escapes_quotes_and_maps_only_after_list_confirms() {
         "inbox",
         "\r\nR3 DELETE x",
         "x\0y",
-        "A/B",
+        "A//B",
+        "A/../B",
+        "A/",
+        "/B",
         "..",
     ] {
         assert!(a.create_imap_folder(&db, invalid).is_err());
@@ -141,5 +144,51 @@ fn rename_rejects_children_and_stale_identity_and_leaves_cache_untouched_on_fail
         );
         assert_eq!(db.wire_name(&a.imap, &key).unwrap().unwrap(), "Old");
         assert_eq!(flags::Link::load(&db, &a, id).unwrap().wire, "Old");
+    }
+}
+
+#[test]
+fn nested_creation_and_leaf_rename_follow_the_list_separator() {
+    let a = account();
+    let db = profile();
+    let parent = "* LIST () \".\" \"A&APE-o.Trabajo\"\r\n";
+    let leaf = "* LIST () \".\" \"A&APE-o.Trabajo.Fotos\"\r\n";
+    let mut io = Script::new(&format!(
+        "{FLAGS_AUTH}{parent}R2 OK\r\nR3 OK\r\n{leaf}R4 OK\r\n"
+    ));
+    let path = encode_path("Año/Trabajo/Fotos").unwrap();
+    create(&mut BufReader::new(&mut io), &a, &db, &path).unwrap();
+    assert!(io.log().contains("R3 CREATE \"A&APE-o.Trabajo.Fotos\""));
+    let (key, name) = db.server_folders(&a.imap).unwrap().pop().unwrap();
+    assert_eq!(name, "IMAP/Año/Trabajo/Fotos");
+    let mut io = Script::new(&format!(
+        "{FLAGS_AUTH}{parent}{leaf}R2 OK\r\n{VALID}R4 OK\r\n"
+    ));
+    let old = Mailbox::remote("A&APE-o.Trabajo.Fotos", &key).unwrap();
+    rename(&mut BufReader::new(&mut io), &a, &db, old, "Viajes").unwrap();
+    assert!(
+        io.log()
+            .contains("R4 RENAME \"A&APE-o.Trabajo.Fotos\" \"A&APE-o.Trabajo.Viajes\"")
+    );
+    assert_eq!(
+        db.server_folders(&a.imap).unwrap(),
+        [(key, "IMAP/Año/Trabajo/Viajes".to_owned())]
+    );
+}
+
+#[test]
+fn nested_create_needs_existing_unambiguous_parent_and_single_leaf() {
+    let a = account();
+    let db = profile();
+    for listing in [
+        "* LIST () NIL \"Old\"\r\n",
+        "* LIST (\\Noinferiors) \"/\" \"Old\"\r\n",
+        "* LIST () \".\" \"Old\"\r\n",
+        "* LIST () \"/\" \"Elsewhere\"\r\n",
+        "* LIST () \"/\" \"Old\"\r\n* LIST () \".\" \"Old\"\r\n",
+    ] {
+        let mut io = Script::new(&format!("{FLAGS_AUTH}{listing}R2 OK\r\n"));
+        assert!(create(&mut BufReader::new(&mut io), &a, &db, "Old/A.B").is_err());
+        assert!(!io.log().contains(" CREATE "));
     }
 }

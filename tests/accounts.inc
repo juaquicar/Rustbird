@@ -126,12 +126,27 @@ static void testAccounts(QWidget *w) {
         }
         auto alerts = d->findChild<QCheckBox *>("alerts");
         assert(!alerts->isEnabled());
+        auto parallel = d->findChild<QCheckBox *>("parallel");
+        assert(!parallel->isEnabled());
         d->findChild<QCheckBox *>("idle")->click();
+        assert(parallel->isEnabled());
+        parallel->click();
+        d->findChild<QCheckBox *>("all_folders")->click();
         d->findChild<QCheckBox *>("bidirectional")->click();
         assert(alerts->isEnabled());
         button(d, "Guardar opciones")->click();
     });
-    auto delivery = call("delivery", {{"imap", true}});
+    auto delivery = call("delivery", {{"imap", true}, {"remember", true}});
+    assert(delivery["parallel"] == true && delivery["all_folders"] == true);
+    QTimer::singleShot(0, [] {
+        auto dlg = QApplication::activeModalWidget();
+        auto tree = dlg->findChild<QTreeWidget *>();
+        assert(tree->topLevelItemCount() == 2);
+        tree->setCurrentItem(tree->topLevelItem(1));
+        button(dlg, "Abrir cuenta")->click();
+    });
+    assert(call("sync-status", {{"rows", QJsonArray{Obj{{"id", 1}}, Obj{{"id", 5}}}}})["profile"] ==
+           5);
     assert(delivery["idle"] == true && delivery["bidirectional"] == true &&
            delivery["minutes"] == 0);
     assert(call("batch-progress", {{"title", "Recibidos"}})["cancelled"] == false);

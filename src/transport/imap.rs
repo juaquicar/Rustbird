@@ -6,9 +6,19 @@ use super::{
 };
 use crate::{MAX_MESSAGE, mail::Outgoing};
 use std::io::{BufRead, BufReader, Read, Write};
+mod recovery;
+use recovery::Recovery;
 
 const MAX_LINE: u64 = 2_000_000;
 const PAGE: u32 = 50;
+
+impl Report {
+    /// An IDLE notification can cover multiple pages. Include duplicates
+    /// and malformed mail because both advance the UID cursor.
+    pub fn full_imap_page(&self) -> bool {
+        self.added + self.duplicates + self.skipped >= PAGE as usize
+    }
+}
 
 pub(super) fn greeting(io: &mut impl BufRead) -> Result<()> {
     let banner = line(io, MAX_LINE)?.to_ascii_uppercase();
@@ -276,13 +286,13 @@ pub(super) fn search_results(rows: &[String], tag: usize, limit: usize) -> Resul
 fn search(
     io: &mut BufReader<impl Read + Write>,
     info: &[String],
-    low: u32,
-    high: u32,
+    (low, high): (u32, u32),
     older: bool,
     expected: u32,
-) -> Result<Vec<u32>> {
+    initial: bool,
+) -> Result<(Vec<u32>, bool)> {
     // Limit the first lookup by sequence number, even for sparse UIDs.
-    let query = if high == 0 {
+    let query = if initial {
         let exists = info.iter().rev().find_map(|s| {
             s.strip_prefix("* ")?
                 .strip_suffix(" EXISTS")?
@@ -290,13 +300,15 @@ fn search(
                 .ok()
         });
         match exists {
-            Some(0) => return Ok(Vec::new()),
+            Some(0) => return Ok((Vec::new(), false)),
             Some(n) if n > PAGE => format!("UID SEARCH {}:*", n - PAGE + 1),
             _ => "UID SEARCH ALL".into(),
         }
+    } else if high == 0 {
+        "UID SEARCH ALL".into()
     } else if older {
         if low <= 1 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         format!("UID SEARCH UID 1:{}", low - 1)
     } else {
@@ -309,14 +321,15 @@ fn search(
     uids.retain(|&uid| high == 0 || if older { uid < low } else { uid > high });
     uids.sort_unstable();
     uids.dedup();
-    if high == 0 || older {
+    if initial || (older && high > 0) {
         uids.reverse();
     }
+    let more = uids.len() > PAGE as usize;
     uids.truncate(PAGE as usize);
-    if high == 0 {
+    if initial {
         uids.reverse();
     }
-    Ok(uids)
+    Ok((uids, more))
 }
 
 struct Message {
@@ -401,7 +414,7 @@ pub(super) fn sync(
     mailbox: Mailbox,
 ) -> Result<Report> {
     authenticate(io, account)?;
-    let report = download(io, account, db, older, &mailbox)?;
+    let (report, _) = download(io, account, db, older, &mailbox)?;
     let _ = command(io, "END LOGOUT");
     Ok(report)
 }
@@ -412,7 +425,7 @@ pub(super) fn download(
     db: &Store,
     older: bool,
     mailbox: &Mailbox,
-) -> Result<Report> {
+) -> Result<(Report, u32)> {
     download_with(io, account, db, older, mailbox, None)
 }
 
@@ -433,7 +446,7 @@ impl Account {
         };
         let io = &mut self.connect_imap()?;
         authenticate(io, self)?;
-        let report = download_with(io, self, db, false, &folder, Some(&mut progress))?;
+        let (report, _) = download_with(io, self, db, false, &folder, Some(&mut progress))?;
         let _ = command(io, "END LOGOUT");
         Ok(report)
     }
@@ -456,6 +469,22 @@ fn history_order(mut ids: Vec<u32>, low: u32, high: u32) -> Vec<u32> {
     ids
 }
 
+// Another window may have progressed while FETCH was on the wire. Never
+// rewind its cursor or claim an interval that this session hasn't examined.
+fn checkpoint(db: &Store, key: &str, previous: &mut String, next: String) -> Result<()> {
+    use crate::sqlite::Value::Text;
+    let updated = db.connection().exec(
+        "INSERT INTO settings(key,value) VALUES(?,?)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE settings.value=?",
+        &[Text(key), Text(&next), Text(previous)],
+    )?;
+    if updated != 1 {
+        return Err("Otra sincronización ha actualizado la carpeta. Vuelve a consultarla".into());
+    }
+    *previous = next;
+    Ok(())
+}
+
 fn download_with(
     io: &mut BufReader<impl Read + Write>,
     account: &Account,
@@ -463,31 +492,48 @@ fn download_with(
     older: bool,
     mailbox: &Mailbox,
     mut progress: Option<&mut dyn FnMut(usize, usize) -> bool>,
-) -> Result<Report> {
+) -> Result<(Report, u32)> {
     let info = imap(io, 2, &mailbox.select(false))?;
     let validity = validity(&info)?.ok_or("Falta UIDVALIDITY en IMAP")?;
     let key = cursor_key(account, validity, mailbox)?;
-    let cursor = db.setting(&key)?;
+    flags::init(db)?;
+    let recovery = Recovery::begin(db, account, mailbox, validity, &key)?;
+    let mut cursor = db.setting(&key)?;
     let (mut low, mut high) = cursor
         .split_once(':')
         .and_then(|(l, h)| Some((l.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
         .filter(|(l, h)| *l > 0 && l <= h)
         .unwrap_or((0, 0));
-    let uids = if progress.is_some() {
+    let (uids, more) = if progress.is_some() {
         let response = imap(io, 3, "UID SEARCH ALL")?;
         check_validity(&response, validity)?;
-        history_order(search_results(&response, 3, 1_000_000)?, low, high)
+        let mut ids = history_order(search_results(&response, 3, 1_000_000)?, low, high);
+        if recovery.is_some() && high == 0 {
+            ids.reverse();
+        }
+        (ids, false)
     } else {
-        search(io, &info, low, high, older, validity)?
+        search(
+            io,
+            &info,
+            (low, high),
+            older && recovery.is_none(),
+            validity,
+            high == 0 && cursor != "0:0",
+        )?
     };
     let total = uids.len();
-    flags::init(db)?;
+    // Distinguish an already checked empty mailbox from a first connection.
+    // Every subsequent UID is new, even when a burst exceeds one page.
+    if total == 0 && high == 0 && cursor.is_empty() {
+        checkpoint(db, &key, &mut cursor, "0:0".into())?;
+    }
     let mut report = Report::default();
     for (i, uid) in uids.into_iter().enumerate() {
         if let Some(check) = progress.as_mut()
             && !check(i, total)
         {
-            break;
+            return Ok((report, validity));
         }
         if flags::known(db, account, mailbox, validity, uid)? {
             report.duplicates += 1;
@@ -495,32 +541,29 @@ fn download_with(
             match fetch(io, i + 4, uid, validity)? {
                 None => report.skipped += 1,
                 Some(message) => {
-                    if receive(
+                    let added = receive(
                         db,
                         &mut report,
                         &message.bytes,
                         message.flags.read,
                         message.flags.starred,
                         mailbox.local,
-                    )? {
-                        flags::record(
-                            db,
-                            account,
-                            mailbox,
-                            &message.bytes,
-                            validity,
-                            uid,
-                            message.flags,
-                        )?;
+                        |id| flags::record(db, account, mailbox, id, validity, uid, message.flags),
+                    )?;
+                    if !added && let Some(scan) = &recovery {
+                        scan.observe(db, mailbox.local, &message.bytes, uid, message.flags)?;
                     }
                 }
             }
         }
         low = if low == 0 { uid } else { low.min(uid) };
         high = high.max(uid);
-        db.configure(&[(&key, &format!("{low}:{high}"))])?;
+        checkpoint(db, &key, &mut cursor, format!("{low}:{high}"))?;
     }
-    Ok(report)
+    if !more && let Some(scan) = recovery {
+        scan.finish(db, account, mailbox, validity)?;
+    }
+    Ok((report, validity))
 }
 
 enum AppendReply {
@@ -617,7 +660,7 @@ mod history_tests {
                 "* OK [UIDVALIDITY 12] ok\r\nR2 OK\r\n* SEARCH 3 7\r\nR3 OK\r\n* 1 FETCH (UID {uid} FLAGS () BODY[] {{{}}}\r\n{raw})\r\nR4 OK\r\n",
                 raw.len()
             ));
-            let report = download_with(
+            let (report, _) = download_with(
                 &mut BufReader::new(&mut socket),
                 &a,
                 &store,
@@ -633,3 +676,7 @@ mod history_tests {
         assert_eq!(store.unread().unwrap(), 2);
     }
 }
+
+#[cfg(test)]
+#[path = "imap/recovery_tests.rs"]
+mod recovery_tests;

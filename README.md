@@ -1,6 +1,6 @@
 # Rustbird para Ubuntu
 
-Rustbird 0.3.0 es un cliente de correo experimental con núcleo en Rust y una
+Rustbird 0.4.0 es un cliente de correo experimental con núcleo en Rust y una
 interfaz de escritorio Qt Widgets en C++. Al abrirlo se usa un perfil persistente.
 Puedes importar correo local, conectar varias cuentas y trabajar con adjuntos,
 contactos, calendarios, tareas y fuentes RSS o Atom.
@@ -32,7 +32,7 @@ Elige una sola modalidad. Para instalar en todo el equipo con APT, desde la raí
 del repositorio y con el paquete ya compilado para Ubuntu amd64, ejecuta
 
 ~~~sh
-sudo apt install ./dist/rustbird_0.3.0_amd64.deb
+sudo apt install ./dist/rustbird_0.4.0_amd64.deb
 ~~~
 
 Si las bibliotecas ya están instaladas, puedes instalar solo para tu usuario
@@ -115,11 +115,21 @@ de renovación.
 ### Sincronización IMAP
 
 * En **Menú → Opciones de correo**, activa **Recibir al instante con IMAP IDLE**
-  para comprobar Recibidos de la cuenta activa mientras Rustbird está abierto.
+  para comprobar Recibidos mientras Rustbird está abierto.
   Si el servidor carece de IDLE se usa el intervalo elegido o cinco minutos.
   La comprobación periódica también funciona de forma independiente. Los
   reintentos tras desconexión esperan entre 5 segundos y 5 minutos. Un rechazo
   de credenciales detiene la recepción. Los avisos de escritorio son opcionales.
+* Para recibir desde varias cuentas a la vez, guarda las credenciales de cada
+  cuenta en el llavero y activa **Seguir recibiendo al cambiar de cuenta**
+  junto con IDLE o un intervalo. Se conserva una conexión IDLE por cuenta y
+  se limitan las descargas a cuatro buzones simultáneos. Usa **Menú → Estado
+  de sincronización** para consultar cada sesión o abrir su cuenta. Al redactar
+  o mantener un diálogo abierto, los avisos se acumulan hasta cerrarlo.
+* **Revisar también las demás carpetas IMAP periódicamente** descubre y recorre
+  las carpetas del servidor en segundo plano. Con solo IDLE se comprueban cada
+  cinco minutos. Si llega una ráfaga de correo se continúan las páginas
+  pendientes. La primera descarga normal trae los 50 mensajes más recientes.
 * **Sincronizar lectura y destacados en ambos sentidos** se activa por cuenta.
   Se aplica al recibir la carpeta y solo a mensajes con vínculo IMAP válido.
   Si hay cambios incompatibles o cambia UIDVALIDITY, el informe indica los
@@ -127,9 +137,14 @@ de renovación.
   recuperar en el menú del lector. Si el servidor confirma la desaparición
   de un mensaje, su copia pasa a **Recuperados de IMAP**.
 * **Menú → Acciones en el servidor IMAP** permite consultar todas las carpetas
-  en serie, sincronizar marcas bajo demanda, crear carpetas de primer nivel
-  y renombrarlas si no tienen subcarpetas. Cada consulta trae hasta 50 mensajes
+  en serie, sincronizar marcas bajo demanda, crear carpetas o subcarpetas de
+  un padre existente con una ruta como **Proyectos/Equipo** y renombrar
+  carpetas sin hijos dentro del mismo nivel. Cada consulta trae hasta 50 mensajes
   por carpeta. La cancelación de un lote se aplica tras la carpeta en curso.
+* Si el servidor cambia UIDVALIDITY, Rustbird revisa el nuevo conjunto de UID.
+  Solo recupera el vínculo de mensajes con una coincidencia exacta y única
+  del original MIME. Las copias ambiguas permanecen locales, sin enviar sus
+  marcas al servidor.
 * **Descargar historial de esta carpeta** recupera los mensajes pendientes
   en una sola conexión de lectura. Puedes detener la descarga al terminar
   un mensaje y reanudarla desde el mismo menú. La consulta de identificadores
@@ -279,13 +294,14 @@ scripts/bench.sh
 scripts/package.sh
 ~~~
 
-El empaquetado usa dpkg-shlibdeps y genera **dist/rustbird_0.3.0_amd64.deb**.
+El empaquetado usa dpkg-shlibdeps y genera **dist/rustbird_0.4.0_amd64.deb**.
 Los artefactos de dist quedan fuera de Git. La prueba opcional
 **scripts/test-upgrade.sh** usa el paquete 0.1.0 de dist y el binario actual
 para comparar los datos de un perfil temporal antes y después de migrar.
 También admite **scripts/test-upgrade.sh dist/rustbird_0.2.1_amd64.deb**.
 La prueba del llavero crea su propia sesión D-Bus y ejecuta la interfaz
-contra un servidor TLS local, con una cuenta ficticia.
+contra un servidor TLS local. Comprueba dos buzones simultáneos y verifica
+que un tercer perfil sin recepción en segundo plano permanece desconectado.
 
 Estas dos pruebas opcionales acceden a servidores públicos. La primera comprueba
 el saludo y TLS de Gmail, Outlook y Yahoo sin iniciar sesión. La segunda consulta
@@ -304,11 +320,11 @@ el arranque del proceso.
 
 | Operación | Tiempo | Pico de memoria residente |
 | --- | ---: | ---: |
-| Importación e indexación | 0,38 s | 29,2 MiB |
-| Consulta por dos términos | 0,01 s | 25,4 MiB |
-| Apertura y captura PNG con Qt sin pantalla | 0,07 s | 55,5 MiB |
+| Importación e indexación | 0,38 s | 28,4 MiB |
+| Consulta por dos términos | 0,01 s | 24,7 MiB |
+| Apertura y captura PNG con Qt sin pantalla | 0,07 s | 55,9 MiB |
 
-Ejecutable de 3.567.904 bytes, sin las bibliotecas compartidas del sistema.
+Ejecutable de 3.608.256 bytes, sin las bibliotecas compartidas del sistema.
 La base ocupó 28.274.688 bytes. Estas mediciones no incluyen adjuntos grandes,
 latencia de red ni una comparación directa con Betterbird.
 

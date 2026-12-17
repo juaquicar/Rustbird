@@ -41,6 +41,7 @@ pub fn authentication_rejected(err: &(dyn std::error::Error + 'static)) -> bool 
     err.is::<AuthenticationRejected>()
 }
 
+#[derive(Clone)]
 pub struct Account {
     pub email: String,
     pub imap: String,
@@ -328,8 +329,9 @@ fn receive(
     read: bool,
     starred: bool,
     folder: &str,
+    inserted: impl FnOnce(i64) -> Result<()>,
 ) -> Result<bool> {
-    match db.receive_into(bytes, read, starred, folder) {
+    match db.receive_with(bytes, read, starred, folder, inserted) {
         Ok(true) => {
             report.added += 1;
             return Ok(true);

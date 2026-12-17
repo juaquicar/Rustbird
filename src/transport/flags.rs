@@ -74,33 +74,30 @@ pub(super) fn record(
     db: &Store,
     account: &Account,
     mailbox: &Mailbox,
-    raw: &[u8],
+    id: i64,
     validity: u32,
     uid: u32,
     remote: Flags,
 ) -> Result<()> {
-    let id = db.received_id(raw, mailbox.local)?.ok_or(MISSING)?;
     // Inbox rules may already have moved the new message. Keep the original
     // destination so the link stays inactive until the message is restored.
-    db.connection().write(|| {
-        let linked = db.connection().exec(
-            "INSERT INTO imap_links(id,server,account,mailbox,folder,validity,uid)
+    let linked = db.connection().exec(
+        "INSERT INTO imap_links(id,server,account,mailbox,folder,validity,uid)
              VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
-            &[
-                Int(id),
-                Text(imap::server_key(account)?),
-                Text(&account.email),
-                Text(mailbox.wire),
-                Text(mailbox.local),
-                Int(validity.into()),
-                Int(uid.into()),
-            ],
-        )?;
-        if linked != 1 {
-            return Err("No se pudo asociar el correo a un UID IMAP único".into());
-        }
-        remember(db, id, remote)
-    })
+        &[
+            Int(id),
+            Text(imap::server_key(account)?),
+            Text(&account.email),
+            Text(mailbox.wire),
+            Text(mailbox.local),
+            Int(validity.into()),
+            Int(uid.into()),
+        ],
+    )?;
+    if linked != 1 {
+        return Err("No se pudo asociar el correo a un UID IMAP único".into());
+    }
+    remember(db, id, remote)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

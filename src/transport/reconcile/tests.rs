@@ -14,11 +14,12 @@ pub(super) fn profile() -> Store {
 pub(super) fn add(db: &Store, uid: u32) -> i64 {
     let raw = format!("Subject: Message {uid}\r\n\r\nBody");
     db.receive(raw.as_bytes(), false, false).unwrap();
+    let id = db.received_id(raw.as_bytes(), "inbox").unwrap().unwrap();
     flags::record(
         db,
         &account(),
         &Mailbox::INBOX,
-        raw.as_bytes(),
+        id,
         13,
         uid,
         Flags {
@@ -27,7 +28,7 @@ pub(super) fn add(db: &Store, uid: u32) -> i64 {
         },
     )
     .unwrap();
-    db.received_id(raw.as_bytes(), "inbox").unwrap().unwrap()
+    id
 }
 
 fn run(db: &Store, response: &str) -> (Result<Changes>, String) {
@@ -325,4 +326,58 @@ fn combined_check_authenticates_once_and_downloads_before_reconciling() {
     assert_eq!(output.matches("R1 LOGIN").count(), 1);
     assert_eq!(output.matches("LOGOUT").count(), 1);
     assert!(output.find("EXAMINE").unwrap() < output.find("SELECT").unwrap());
+}
+
+#[test]
+fn reset_relinks_exact_sources_and_starts_fresh_flag_baselines() {
+    let db = profile();
+    let a = account();
+    let id = add(&db, 12);
+    db.action(id, "star").unwrap();
+    db.set_tag(&[id], 3, true).unwrap();
+    let raw = String::from_utf8(db.raw(id).unwrap()).unwrap();
+    let reset = "* OK [UIDVALIDITY 30] ok\r\nR2 OK [READ-WRITE]\r\n";
+    let mut stream = Script::new(&format!(
+        "{FLAGS_AUTH}{reset}* SEARCH 8\r\nR3 OK\r\n* 1 FETCH (UID 8 FLAGS (\\Seen) BODY[] {{{}}}\r\n{raw})\r\nR4 OK\r\n{reset}* 1 FETCH (UID 8 FLAGS (\\Seen))\r\nR3 OK\r\n",
+        raw.len(),
+    ));
+    let (report, changes) = download_and_reconcile(
+        &mut BufReader::new(&mut stream),
+        &a,
+        &db,
+        Mailbox::INBOX,
+        false,
+    )
+    .unwrap();
+    assert_eq!((report.added, report.duplicates), (0, 1));
+    assert_eq!(changes, Changes::default());
+    assert!(!stream.log().contains(" STORE "));
+    let linked = Link::load(&db, &a, id).unwrap();
+    assert_eq!((linked.validity, linked.uid), (30, 8));
+    assert!(!linked.local.read && linked.local.starred);
+    assert_eq!(db.list("inbox", "", 0).unwrap()[0].tags, 8);
+    assert_eq!(db.raw(id).unwrap(), raw.as_bytes());
+}
+
+#[test]
+fn change_between_examine_and_select_aborts_before_flag_commands() {
+    let db = profile();
+    let id = add(&db, 12);
+    db.action(id, "star").unwrap();
+    let mut stream = Script::new(&format!(
+        "{FLAGS_AUTH}* OK [UIDVALIDITY 30] ok\r\nR2 OK\r\n* SEARCH\r\nR3 OK\r\n{FLAGS_SELECT}* 1 FETCH (UID 12 FLAGS ())\r\nR3 OK\r\n"
+    ));
+    assert!(
+        download_and_reconcile(
+            &mut BufReader::new(&mut stream),
+            &account(),
+            &db,
+            Mailbox::INBOX,
+            false
+        )
+        .is_err()
+    );
+    assert!(!stream.log().contains("UID FETCH"));
+    assert!(!stream.log().contains(" STORE "));
+    assert_eq!(db.list("starred", "", 0).unwrap()[0].id, id);
 }

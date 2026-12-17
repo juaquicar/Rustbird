@@ -112,7 +112,8 @@ struct App {
     profiles: Option<Profiles>,
     profile_id: i64,
     global: bool,
-    session: Option<Session>,
+    peers: receiving::Peers,
+    last_peer: i64,
     background: Background,
     interactive: bool,
     folder: String,
@@ -120,12 +121,11 @@ struct App {
     page: i64,
     selected: Option<Item>,
     job: Option<JoinHandle<Result<(String, bool)>>>,
-    automatic: bool,
 }
 impl App {
     fn account(&self) -> Result<Account> {
         let mut a = Account::load(&self.db)?;
-        if let Some(session) = &self.session
+        if let Some(session) = &self.background.session
             && session.valid_for(&a)
             && !session.expired()
             && session.matches(&self.db)?
@@ -314,8 +314,17 @@ impl App {
         let folders = self.db.server_folders(&a.imap)?;
         let result = ui(
             "delivery",
-            json!({"email":a.email,"folders":folders,"minutes":self.db.setting("interval")?.parse::<i64>().unwrap_or(0),
-            "imap":a.uses_imap(),"idle":self.db.setting("idle")?=="1","bidirectional":self.db.setting("bidirectional")?=="1","alerts":self.db.setting("alerts")?=="1","sent":self.db.setting("sent_folder")?}),
+            json!({
+                "email":a.email, "folders":folders, "imap":a.uses_imap(),
+                "minutes":self.db.setting("interval")?.parse::<i64>().unwrap_or(0),
+                "remember":!self.db.setting("secret_slot")?.is_empty(),
+                "parallel":self.db.setting("parallel")?=="1",
+                "all_folders":self.db.setting("all_folders")?=="1",
+                "idle":self.db.setting("idle")?=="1",
+                "bidirectional":self.db.setting("bidirectional")?=="1",
+                "alerts":self.db.setting("alerts")?=="1",
+                "sent":self.db.setting("sent_folder")?
+            }),
         );
         if let Some(minutes) = result["minutes"].as_i64() {
             let sent = text(&result, "sent");
@@ -328,6 +337,22 @@ impl App {
                 ("interval", &minutes.to_string()),
                 ("alerts", if result["alerts"] == true { "1" } else { "0" }),
                 ("sent_folder", sent),
+                (
+                    "parallel",
+                    if result["parallel"] == true && !self.db.setting("secret_slot")?.is_empty() {
+                        "1"
+                    } else {
+                        "0"
+                    },
+                ),
+                (
+                    "all_folders",
+                    if a.uses_imap() && result["all_folders"] == true {
+                        "1"
+                    } else {
+                        "0"
+                    },
+                ),
                 (
                     "idle",
                     if a.uses_imap() && result["idle"] == true {
@@ -345,7 +370,7 @@ impl App {
                     },
                 ),
             ])?;
-            self.background = Background::default();
+            self.background.reset_preferences();
             self.schedule()?;
             status("Opciones de correo guardadas");
         }
@@ -355,12 +380,11 @@ impl App {
         let profiles = self.profiles.as_ref().ok_or("Perfil temporal")?;
         let (path, db) = profiles.select(id)?;
         let changed = id != self.profile_id;
+        let old_db = std::mem::replace(&mut self.db, db);
+        let old_path = std::mem::replace(&mut self.path, path);
         if changed {
-            self.background = Background::default();
-            self.session = None;
+            self.park(old_path, old_db);
         }
-        self.db = db;
-        self.path = path;
         self.profile_id = id;
         if changed {
             self.restore_session()?;
@@ -417,12 +441,12 @@ impl App {
             };
             match save() {
                 Ok(Some((id, mut s))) => {
-                    self.background = Background::default();
                     if adding {
                         self.switch(id)?;
                     }
+                    self.background = Background::default();
                     let stored = s.persist(&self.db, v["remember"] == true, previous.as_ref());
-                    self.session = Some(s);
+                    self.background.session = Some(s);
                     self.schedule()?;
                     self.refresh(self.selected.as_ref().map(|i| i.id))?;
                     if let Err(e) = stored {
@@ -454,7 +478,7 @@ impl App {
             error(&e.to_string());
         }
         self.background = Background::default();
-        self.session = Some(session);
+        self.background.session = Some(session);
         self.schedule()
     }
     fn compose(&mut self, cmd: &str, initial: Mail) -> Result<()> {
@@ -704,13 +728,16 @@ impl App {
         if cmd == "poll" {
             return Ok(true);
         }
-        if matches!(cmd, "auto-sync" | "tick") {
+        if cmd == "tick" {
             if v["profile"].as_i64() == Some(self.profile_id) {
-                self.background_event(cmd == "auto-sync")?;
+                self.background_event()?;
             }
             return Ok(true);
         }
-        if self.job.is_some()
+        if (self.job.is_some()
+            || (self.background.busy()
+                && !(cmd == "close"
+                    || self.background.persistent() && matches!(cmd, "switch" | "sync-status"))))
             && !matches!(
                 cmd,
                 "select" | "prev" | "next" | "filter" | "folder" | "download" | "export"
@@ -831,6 +858,10 @@ impl App {
                     "Recuperado en Borradores"
                 });
             }
+            "sync-status" => {
+                self.sync_status()?;
+                return Ok(true);
+            }
             "delivery" => {
                 self.delivery()?;
                 return Ok(true);
@@ -838,8 +869,9 @@ impl App {
             "forget" => {
                 let old = Session::configuration(&self.db)?;
                 old.clear()?;
-                self.db.configure(&[("secret_slot", "")])?;
-                self.session = None;
+                self.db
+                    .configure(&[("secret_slot", ""), ("parallel", "0")])?;
+
                 self.background = Background::default();
                 self.schedule()?;
                 status("Sesión cerrada y credenciales locales olvidadas");
@@ -1027,7 +1059,6 @@ impl App {
                     return Ok(true);
                 }
                 let a = self.account()?;
-                self.schedule()?;
                 let path = self.path.clone();
                 if matches!(
                     cmd,
@@ -1250,7 +1281,8 @@ pub fn run(
         profiles,
         profile_id: 0,
         global: false,
-        session: None,
+        peers: receiving::Peers::default(),
+        last_peer: 0,
         background: Background::default(),
         interactive: !demo && screenshot.is_none(),
         folder: "inbox".into(),
@@ -1258,7 +1290,6 @@ pub fn run(
         page: 0,
         selected: None,
         job: None,
-        automatic: false,
     };
     let id = app
         .profiles
@@ -1274,6 +1305,7 @@ pub fn run(
         app.refresh(None)?;
         status(&format!("No se ha podido abrir la cuenta anterior ({e})"));
     }
+    app.start_peers()?;
     if let Some(m) = initial {
         ui("show", json!({}));
         app.compose("compose", m)?;

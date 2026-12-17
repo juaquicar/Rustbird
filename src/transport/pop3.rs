@@ -188,7 +188,7 @@ pub(super) fn sync(
     let mut report = Report::default();
     for (num, uid) in pending {
         if let Some(raw) = retrieve(io, *num)? {
-            receive(db, &mut report, &raw, false, false, "inbox")?;
+            receive(db, &mut report, &raw, false, false, "inbox", |_| Ok(()))?;
         } else {
             report.skipped += 1;
         }

@@ -357,6 +357,19 @@ impl Store {
         starred: bool,
         folder: &str,
     ) -> Result<bool> {
+        self.receive_with(raw, read, starred, folder, |_| Ok(()))
+    }
+
+    /// Bind transport metadata to the inserted row in the same transaction.
+    /// A duplicate never runs the callback, even when it came from an import.
+    pub(crate) fn receive_with(
+        &self,
+        raw: &[u8],
+        read: bool,
+        starred: bool,
+        folder: &str,
+        inserted: impl FnOnce(i64) -> Result<()>,
+    ) -> Result<bool> {
         let mut m = mail::parse(raw)?;
         m.read = read;
         m.starred = starred;
@@ -367,6 +380,7 @@ impl Store {
             if folder == "inbox" {
                 crate::rules::incoming(self, id, &m)?;
             }
+            inserted(id)?;
             Ok(true)
         })
     }

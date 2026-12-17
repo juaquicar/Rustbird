@@ -289,7 +289,7 @@ class Window : public QWidget {
     QPlainTextEdit *body = new QPlainTextEdit;
     QComboBox *files = new QComboBox;
     QWidget *downloads = new QWidget;
-    QTimer debounce, checkMail, checkIdle;
+    QTimer debounce, checkIdle;
     int timerProfile = 0;
     void notify(QString cmd) { events.enqueue({{"cmd", cmd}}); }
     void watch(QPushButton *b, QString cmd) {
@@ -562,6 +562,7 @@ class Window : public QWidget {
         folderActions->addAction("Desplegar todas", this->folders, &QTreeWidget::expandAll);
         folderActions->addAction("Contraer todas", this->folders, &QTreeWidget::collapseAll);
         trayOptions(options);
+        action("Estado de sincronización…", "sync-status");
         action("Opciones de correo…", "delivery");
         action("Búsquedas guardadas…", "saved");
         action("Filtros de mensajes…", "rules");
@@ -895,10 +896,6 @@ class Window : public QWidget {
 
   public:
     explicit Window(const Obj &init) {
-        connect(&checkMail, &QTimer::timeout, this, [this] {
-            if (!QApplication::activeModalWidget())
-                events.enqueue({{"cmd", "auto-sync"}, {"profile", timerProfile}});
-        });
         connect(&checkIdle, &QTimer::timeout, this, [this] {
             if (!QApplication::activeModalWidget() && events.isEmpty())
                 events.enqueue({{"cmd", "tick"}, {"profile", timerProfile}});
@@ -990,14 +987,11 @@ class Window : public QWidget {
         }
     }
     void schedule(const Obj &o) {
-        checkMail.stop();
+
         checkIdle.stop();
         if (o["watch"].toBool())
             checkIdle.start(1000);
         timerProfile = o["profile"].toInt();
-        const int minutes = o["minutes"].toInt();
-        if (minutes >= 5 && minutes <= 60)
-            checkMail.start(minutes * 60000);
     }
     void applyFilter(const Obj &o) {
         resetFilter();
@@ -1395,6 +1389,8 @@ extern "C" const char *rustbird_ui(const char *command, const char *input) {
             answer["password"] = pass.text();
     } else if (cmd == "delivery")
         answer = deliveryDialog(win.get(), o);
+    else if (cmd == "sync-status")
+        answer = syncStatusDialog(win.get(), o);
     else if (cmd == "schedule")
         win->schedule(o);
     else if (cmd == "notify")

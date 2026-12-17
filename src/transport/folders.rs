@@ -166,6 +166,7 @@ struct Listing {
     separator: Option<char>,
     selectable: bool,
     children: bool,
+    allows_children: bool,
 }
 
 impl Listing {
@@ -230,6 +231,7 @@ fn discover(io: &mut BufReader<impl Read + Write>, tag: usize) -> Result<Vec<Lis
             separator,
             selectable: !has("\\Noselect") && !has("\\NonExistent"),
             children: has("\\HasChildren"),
+            allows_children: !has("\\Noinferiors") && !has("\\NonExistent"),
         });
     }
     Err("Demasiadas carpetas IMAP".into())
@@ -244,7 +246,7 @@ fn encode(name: &str) -> Result<String> {
         || name.contains('/')
         || matches!(name, "." | "..")
     {
-        return Err("Escribe un nombre de carpeta IMAP de primer nivel válido".into());
+        return Err("Escribe un nombre de carpeta IMAP válido".into());
     }
     let mut wire = String::new();
     let mut bytes = Vec::new();
@@ -276,9 +278,59 @@ fn encode(name: &str) -> Result<String> {
     Ok(wire)
 }
 
+fn encode_path(name: &str) -> Result<String> {
+    if name.len() > 4000 {
+        return Err(INVALID.into());
+    }
+    let mut parts = name.split('/').peekable();
+    let mut path = String::new();
+    while let Some(part) = parts.next() {
+        if path.is_empty() && parts.peek().is_some() && part.eq_ignore_ascii_case("INBOX") {
+            path.push_str("INBOX");
+        } else {
+            if !path.is_empty() {
+                path.push('/');
+            }
+            path.push_str(&encode(part)?);
+        }
+    }
+    Ok(path)
+}
+
+// The UI uses slash-separated paths. LIST identifies the existing parent
+// and its actual hierarchy delimiter, which can differ between namespaces.
+fn create_target(path: &str, rows: &[Listing]) -> Result<String> {
+    let wire = if let Some((parent, leaf)) = path.rsplit_once('/') {
+        let mut parents = rows.iter().filter_map(|row| {
+            let sep = row.separator?;
+            (row.allows_children && row.wire.split(sep).eq(parent.split('/')))
+                .then_some((&row.wire, sep))
+        });
+        let (prefix, sep) = parents
+            .next()
+            .ok_or("Elige una carpeta superior existente que admita subcarpetas")?;
+        if parents.next().is_some() || leaf.contains(sep) {
+            return Err(INVALID.into());
+        }
+        format!("{prefix}{sep}{leaf}")
+    } else {
+        if rows
+            .iter()
+            .any(|r| r.separator.is_some_and(|sep| path.contains(sep)))
+        {
+            return Err(INVALID.into());
+        }
+        path.to_owned()
+    };
+    if rows.iter().any(|r| r.wire == wire) {
+        return Err("Ya hay una carpeta con este nombre en el servidor".into());
+    }
+    Ok(wire)
+}
+
 impl Account {
     pub fn create_imap_folder(&self, db: &Store, name: &str) -> Result<String> {
-        let wire = encode(name)?;
+        let wire = encode_path(name)?;
         create(&mut self.connect_imap()?, self, db, &wire)
     }
 
@@ -301,13 +353,8 @@ fn create(
 ) -> Result<String> {
     imap::authenticate(io, account)?;
     let rows = discover(io, 2)?;
-    if rows
-        .iter()
-        .any(|r| r.wire == wire || r.separator.is_some_and(|sep| wire.contains(sep)))
-    {
-        return Err("Elige otro nombre de primer nivel que no exista en el servidor".into());
-    }
-    imap::imap(io, 3, &format!("CREATE {}", quoted_remote(wire)?))
+    let wire = create_target(wire, &rows)?;
+    imap::imap(io, 3, &format!("CREATE {}", quoted_remote(&wire)?))
         .map_err(|_| "Creación sin confirmar. Consulta la lista de carpetas antes de repetirla")?;
     let warning = "Carpeta creada. Vuelve a buscar carpetas IMAP para añadirla al perfil";
     let created = discover(io, 4)
@@ -331,11 +378,40 @@ fn rename(
     account: &Account,
     db: &Store,
     old: Mailbox,
-    wire: &str,
+    leaf: &str,
 ) -> Result<String> {
     flags::init(db)?;
     let conn = db.connection();
-    let title = format!("IMAP/{}", decode(wire).ok_or(INVALID)?);
+    imap::authenticate(io, account)?;
+    let rows = discover(io, 2)?;
+    let current = rows
+        .iter()
+        .find(|r| r.wire == old.wire && r.selectable)
+        .ok_or(INVALID)?;
+    // RENAME also renames descendants. Only change the final component of
+    // a leaf mailbox, never its parent or an unconfirmed subtree.
+    let mut target = leaf.to_owned();
+    if let Some(sep) = current.separator {
+        let prefix = format!("{}{sep}", old.wire);
+        if leaf.contains(sep) || rows.iter().any(|r| r.wire.starts_with(&prefix)) {
+            return Err("Elige una carpeta sin subcarpetas y escribe solo el nombre nuevo".into());
+        }
+        if let Some((parent, _)) = old.wire.rsplit_once(sep) {
+            target = format!("{parent}{sep}{leaf}");
+        }
+    }
+    let wire = target.as_str();
+    if current.children || rows.iter().any(|r| r.wire == wire) {
+        return Err("Elige una carpeta sin subcarpetas y un nombre libre".into());
+    }
+    let mut display = decode(wire).ok_or(INVALID)?;
+    if let Some(sep) = current.separator {
+        display = display.replace(sep, "/");
+    }
+    if display.len() > 4000 {
+        return Err(INVALID.into());
+    }
+    let title = format!("IMAP/{display}");
     let server = imap::server_key(account)?;
     if !conn
         .query(
@@ -352,25 +428,6 @@ fn rename(
         .is_empty()
     {
         return Err("Ya hay una carpeta con este nombre en el perfil".into());
-    }
-    imap::authenticate(io, account)?;
-    let rows = discover(io, 2)?;
-    let current = rows
-        .iter()
-        .find(|r| r.wire == old.wire && r.selectable)
-        .ok_or(INVALID)?;
-    // RENAME also renames descendants, including non-selectable names.
-    // Avoid a hidden subtree change when only one folder was confirmed.
-    if current.children
-        || rows.iter().any(|r| r.wire == wire)
-        || current.separator.is_some_and(|sep| {
-            let prefix = format!("{}{sep}", old.wire);
-            old.wire.contains(sep)
-                || wire.contains(sep)
-                || rows.iter().any(|r| r.wire.starts_with(&prefix))
-        })
-    {
-        return Err("Elige una carpeta de primer nivel sin subcarpetas y un nombre libre".into());
     }
     let info = imap::imap(io, 3, &old.select(false))?;
     let validity = imap::validity(&info)?.ok_or(flags::STALE)?;

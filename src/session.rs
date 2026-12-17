@@ -427,6 +427,17 @@ mod tests {
         )?;
         session.account.save(&db)?;
         session.persist(&db, true, None)?;
-        db.configure(&[("idle", "1"), ("bidirectional", "1")])
+        db.configure(&[("idle", "1"), ("bidirectional", "1"), ("parallel", "1")])?;
+        let profiles = rustbird::profiles::Profiles::open(&path)?;
+        for (alias, enabled) in [("second", "1"), ("paused", "0")] {
+            let mut s = Session::from_form(
+                &json!({"email":format!("{alias}@example.org"),"imap":format!("127.0.0.1:{port}"),"password":format!("local-{alias}")}),
+            )?;
+            let id = profiles.add(&s.account)?;
+            let (_, other) = profiles.open_mailbox(id)?;
+            s.persist(&other, true, None)?;
+            other.configure(&[("idle", "1"), ("bidirectional", "1"), ("parallel", enabled)])?;
+        }
+        Ok(())
     }
 }

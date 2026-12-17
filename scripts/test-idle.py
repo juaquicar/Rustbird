@@ -22,7 +22,10 @@ subprocess.run(["openssl", "req", "-x509", "-newkey", "ec",
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 context.load_cert_chain(cert, key)
 trigger = threading.Event()
-stored = threading.Event()
+stored = {name: threading.Event() for name in ("test", "second")}
+connected = set()
+simultaneous = threading.Barrier(2, timeout=5)
+downloading = threading.Barrier(2, timeout=5)
 shutdown = threading.Event()
 
 
@@ -36,7 +39,11 @@ class LocalMailbox(socketserver.StreamRequestHandler):
             if cmd == "CAPABILITY":
                 send("* CAPABILITY IMAP4rev1 IDLE")
             elif cmd.startswith("LOGIN "):
-                assert cmd == 'LOGIN "test@example.org" "only-for-local-tests"'
+                alias = cmd.split('"')[1].split("@")[0]
+                connected.add(alias)
+                password = "only-for-local-tests" if alias == "test" else f"local-{alias}"
+                assert alias in stored
+                assert cmd == f'LOGIN "{alias}@example.org" "{password}"'
             elif cmd in ("EXAMINE INBOX", "SELECT INBOX"):
                 send("* 1 EXISTS")
                 send("* OK [UIDVALIDITY 13] mailbox")
@@ -44,6 +51,7 @@ class LocalMailbox(socketserver.StreamRequestHandler):
                     send(f"{tag} OK [READ-WRITE]")
                     continue
             elif cmd == "IDLE":
+                simultaneous.wait()
                 send("+ ready")
                 if trigger.wait(timeout=10):
                     send("* 1 FETCH (FLAGS (\\Seen))")
@@ -53,16 +61,17 @@ class LocalMailbox(socketserver.StreamRequestHandler):
                 send("* SEARCH 1")
             elif cmd.startswith("UID FETCH 1 "):
                 if "BODY.PEEK" in cmd:
-                    body = "From: test@example.org\r\nSubject: TLS local\r\n\r\nHello"
+                    downloading.wait()
+                    body = f"From: {alias}@example.org\r\nSubject: TLS {alias}\r\n\r\nHello"
                     send(f"* 1 FETCH (UID 1 FLAGS () BODY[] {{{len(body)}}}\r\n{body})")
                 else:
                     flags = "\\Seen" if trigger.is_set() else ""
-                    if stored.is_set():
+                    if stored[alias].is_set():
                         flags += " \\Flagged"
                     send(f"* 1 FETCH (UID 1 FLAGS ({flags}))")
             elif cmd == "UID STORE 1 +FLAGS.SILENT (\\Flagged)":
                 assert trigger.is_set()
-                stored.set()
+                stored[alias].set()
             elif cmd == "LOGOUT":
                 return
             else:
@@ -90,20 +99,27 @@ with socketserver.ThreadingTCPServer(("127.0.0.1", 0), LocalMailbox) as server:
                     "desktop::session::tests::seed_private_desktop"], env=env, check=True)
     path = Path(env["XDG_DATA_HOME"]) / "rustbird" / "mail.sqlite3"
     assert path.is_file()
-    db = sqlite3.connect(path, isolation_level=None)
+    dbs = {"test": sqlite3.connect(path, isolation_level=None),
+           "second": sqlite3.connect(path.parent / "account-1.sqlite3", isolation_level=None)}
     client = subprocess.Popen([sys.argv[2]], env=env)
     try:
-        wait_for(lambda: db.execute("SELECT COUNT(*) FROM mail").fetchone() == (1,))
-        wait_for(lambda: db.execute("SELECT COUNT(*) FROM imap_baselines").fetchone() == (1,))
-        assert db.execute("SELECT subject,seen,star FROM mail").fetchall() == [("TLS local", 0, 0)]
-        db.execute("UPDATE mail SET star=1")
+        for name, db in dbs.items():
+            wait_for(lambda: db.execute("SELECT COUNT(*) FROM mail").fetchone() == (1,))
+            wait_for(lambda: db.execute("SELECT COUNT(*) FROM imap_baselines").fetchone() == (1,))
+            assert db.execute("SELECT subject,seen,star FROM mail").fetchall() == [(f"TLS {name}", 0, 0)]
+            db.execute("UPDATE mail SET star=1")
         trigger.set()
-        wait_for(lambda: stored.is_set() and db.execute(
-            "SELECT seen,star FROM mail").fetchall() == [(1, 1)])
-        print("Desktop restored saved credentials, connected by TLS and merged two IMAP IDLE updates")
+        for name, db in dbs.items():
+            wait_for(lambda: stored[name].is_set() and db.execute(
+                "SELECT seen,star FROM mail").fetchall() == [(1, 1)])
+        assert connected == {"test", "second"}
+        with sqlite3.connect(path.parent / "account-2.sqlite3") as paused:
+            assert paused.execute("SELECT COUNT(*) FROM mail").fetchone() == (0,)
+        print("Two concurrent TLS sessions, IDLE connections, downloads and flag merges verified. Third account stayed offline.")
     finally:
         shutdown.set()
         client.terminate()
         client.wait(timeout=3)
-        db.close()
+        for db in dbs.values():
+            db.close()
         server.shutdown()

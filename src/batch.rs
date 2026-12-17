@@ -63,7 +63,10 @@ impl Batch {
 }
 
 impl App {
-    fn other_account(&self, id: i64) -> Result<(Account, PathBuf)> {
+    fn other_account(&mut self, id: i64) -> Result<(Account, PathBuf)> {
+        if let Some(peer) = self.peer_account(id)? {
+            return Ok(peer);
+        }
         let (path, db) = self
             .profiles
             .as_ref()
@@ -109,10 +112,12 @@ impl App {
                 }
             };
             let title = format!("{} / {} · {email}", i + 1, profiles.len());
-            if let Err(e) = batch.check(&title, a, path, "inbox".into())
-                && active
-            {
-                self.stop_auth(&e.to_string())?;
+            if let Err(e) = batch.check(&title, a, path, "inbox".into()) {
+                if active {
+                    self.stop_auth(&e.to_string())?;
+                } else {
+                    self.pause_peer(*id, &e.to_string());
+                }
             }
         }
         if batch.results.is_empty() {
