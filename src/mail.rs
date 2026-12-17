@@ -13,6 +13,8 @@ pub struct Attachment {
 pub struct Mail {
     pub sender: String,
     pub to: String,
+    pub cc: String,
+    pub bcc: String,
     pub subject: String,
     pub body: String,
     pub message_id: String,
@@ -99,9 +101,60 @@ fn block(out: &mut String, data: &[u8]) {
     }
 }
 
-// Builds the exact bytes used for local drafts, SMTP DATA and sent mail.
+fn fold_list(s: &str) -> String {
+    s.split([',', ';'])
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join(",\r\n ")
+}
+
+/// The local copy may have a leading Bcc field. Only wire() goes to SMTP DATA.
+pub struct Outgoing {
+    local: Vec<u8>,
+    start: usize,
+    envelope: String,
+}
+impl Outgoing {
+    pub fn new(m: &Mail) -> Result<Self> {
+        let mut local = compose(m)?;
+        let mut start = 0;
+        if !m.bcc.trim().is_empty() {
+            let private = format!("Bcc: {}\r\n", fold_list(&m.bcc));
+            start = private.len();
+            local.splice(0..0, private.bytes());
+        }
+        if local.len() > MAX_MESSAGE {
+            return Err("El correo supera 32 MiB".into());
+        }
+        let envelope = [m.to.as_str(), m.cc.as_str(), m.bcc.as_str()]
+            .into_iter()
+            .filter(|s| !s.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+        Ok(Self {
+            local,
+            start,
+            envelope,
+        })
+    }
+    pub fn recipients(&self) -> Result<Vec<&str>> {
+        let mut unique = std::collections::HashSet::new();
+        Ok(recipients(&self.envelope)?
+            .into_iter()
+            .filter(|s| unique.insert(*s))
+            .collect())
+    }
+    pub fn local(&self) -> &[u8] {
+        &self.local
+    }
+    pub fn wire(&self) -> &[u8] {
+        &self.local[self.start..]
+    }
+}
+
+// Serialize the public headers and MIME body once.
 pub fn compose(m: &Mail) -> Result<Vec<u8>> {
-    if [&m.sender, &m.to, &m.subject, &m.parent]
+    if [&m.sender, &m.to, &m.cc, &m.bcc, &m.subject, &m.parent]
         .iter()
         .any(|v| v.chars().any(char::is_control) || v.len() > 4096)
     {
@@ -121,17 +174,16 @@ pub fn compose(m: &Mail) -> Result<Vec<u8>> {
         std::process::id(),
         &blake3::hash(m.body.as_bytes()).to_hex()[..12]
     );
-    let to =
-        m.to.split([',', ';'])
-            .map(str::trim)
-            .collect::<Vec<_>>()
-            .join(",\r\n ");
+    let to = fold_list(&m.to);
     let mut out = format!(
         "Date: {}\r\nMessage-ID: <{token}@rustbird.local>\r\nFrom: {}\r\nTo: {to}\r\nSubject: {}\r\nMIME-Version: 1.0\r\n",
         now.format(&Rfc2822)?,
         m.sender,
         encoded(&m.subject)
     );
+    if !m.cc.trim().is_empty() {
+        out.push_str(&format!("Cc: {}\r\n", fold_list(&m.cc)));
+    }
     if !m.parent.is_empty() && !m.parent.contains(['<', '>', ' ']) {
         out.push_str(&format!(
             "In-Reply-To: <{}>\r\nReferences: <{}>\r\n",
@@ -185,6 +237,35 @@ mod tests {
         assert_eq!(result.files[0].data, m.files[0].data);
         assert_eq!(result.sender, m.sender);
         assert!(result.date > 0);
+    }
+    #[test]
+    fn private_copy_is_not_part_of_data() {
+        let m = Mail {
+            sender: "ana@example.org".into(),
+            to: "bea@example.org".into(),
+            cc: "luis@example.org".into(),
+            bcc: "hidden@example.org, z@example.org, bea@example.org".into(),
+            body: "hola".into(),
+            ..Mail::default()
+        };
+        let out = Outgoing::new(&m).unwrap();
+        assert_eq!(
+            out.recipients().unwrap(),
+            [
+                "bea@example.org",
+                "luis@example.org",
+                "hidden@example.org",
+                "z@example.org"
+            ]
+        );
+        let wire = std::str::from_utf8(out.wire()).unwrap();
+        assert!(!wire.contains("hidden@example.org"));
+        assert!(!wire.contains("Bcc:"));
+        assert!(wire.contains("Cc: luis@example.org"));
+        let local = parse(out.local()).unwrap();
+        assert!(local.bcc.contains("hidden@example.org"));
+        assert_eq!(local.cc, m.cc);
+        assert_eq!(parse(out.wire()).unwrap().message_id, local.message_id);
     }
     #[test]
     fn rejects_injection() {

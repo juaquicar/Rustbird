@@ -74,9 +74,9 @@ impl Account {
     pub fn sync(&self, db: &Store, older: bool) -> Result<Report> {
         self.imap_session(self.connect(&self.imap, 993)?, db, older)
     }
-    pub fn send(&self, to: &str, raw: &[u8]) -> Result<()> {
-        let recipients = mail::recipients(to)?;
-        self.smtp_session(self.connect(&self.smtp, 465)?, &recipients, raw)
+    pub fn send(&self, out: &mail::Outgoing) -> Result<()> {
+        let recipients = out.recipients()?;
+        self.smtp_session(self.connect(&self.smtp, 465)?, &recipients, out.wire())
     }
     fn imap_session(&self, io: impl Read + Write, db: &Store, older: bool) -> Result<Report> {
         let mut conn = BufReader::new(io);

@@ -115,6 +115,8 @@ pub(super) fn parse(raw: &[u8]) -> Result<Mail> {
         let mut m = Mail {
             sender: header(c"From"),
             to: header(c"To"),
+            cc: header(c"Cc"),
+            bcc: header(c"Bcc"),
             subject: copy(camel_mime_message_get_subject(msg.0)),
             message_id: header(c"Message-ID").trim_matches(['<', '>']).to_owned(),
             reply_to: header(c"Reply-To"),

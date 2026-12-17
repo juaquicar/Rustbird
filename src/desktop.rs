@@ -268,9 +268,7 @@ impl App {
             }
         }
         let ready = !self.demo && !a.password.is_empty() && !a.smtp.is_empty();
-        let raw;
-        let send;
-        loop {
+        let (raw, draft_id, send) = loop {
             let from = if self.demo {
                 "Demo local"
             } else if !ready {
@@ -280,15 +278,17 @@ impl App {
             };
             let v = ui(
                 "compose",
-                json!({"email":from,"to":m.to,"subject":m.subject,"body":m.body,"files":files(&m),"send":ready}),
+                json!({"email":from,"to":m.to,"cc":m.cc,"bcc":m.bcc,"subject":m.subject,"body":m.body,"files":files(&m),"send":ready}),
             );
             let Some(paths) = v["paths"].as_array() else {
                 return Ok(());
             };
             m.to = text(&v, "to").to_owned();
+            m.cc = text(&v, "cc").to_owned();
+            m.bcc = text(&v, "bcc").to_owned();
             m.subject = text(&v, "subject").to_owned();
             m.body = text(&v, "body").to_owned();
-            let result = (|| -> Result<Vec<u8>> {
+            let result = (|| -> Result<mail::Outgoing> {
                 let mut attachments = Vec::new();
                 let mut left: usize = 24 * 1024 * 1024;
                 for path in paths {
@@ -320,31 +320,29 @@ impl App {
                     attachments.push(file);
                 }
                 m.files = attachments;
+                let data = mail::Outgoing::new(&m)?;
                 if v["send"] == true {
-                    mail::recipients(&m.to)?;
+                    data.recipients()?;
                 }
-                mail::compose(&m)
+                Ok(data)
             })();
             match result {
                 Err(e) => error(&e.to_string()),
-                Ok(data) => match self.db.save(&data, "drafts", draft) {
+                Ok(data) => match self.db.save(data.local(), "drafts", draft) {
                     Err(e) => error(&e.to_string()),
                     Ok(id) => {
-                        raw = data;
-                        draft = Some(id);
-                        send = ready && v["send"] == true;
-                        break;
+                        break (data, id, ready && v["send"] == true);
                     }
                 },
             }
-        }
+        };
         if send {
             let path = self.path.clone();
             status("Enviando por SMTP…");
             self.job = Some(thread::spawn(move || {
-                a.send(&m.to, &raw)?;
+                a.send(&raw)?;
                 Store::open(&path)
-                    .and_then(|db| db.save(&raw, "sent", draft))
+                    .and_then(|db| db.mark_sent(draft_id))
                     .map_err(|e| {
                         format!("Enviado. No vuelvas a enviar. Falló la copia local ({e})")
                     })?;
@@ -388,7 +386,7 @@ impl App {
                 if v["file"] == true {
                     q.push_str(" con:adjunto")
                 }
-                self.query = q;
+                self.query = q.to_lowercase();
                 self.page = 0;
             }
             "prev" => self.page = (self.page - 1).max(0),

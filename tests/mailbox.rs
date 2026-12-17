@@ -120,3 +120,17 @@ fn draft_without_an_account_is_editable() {
     assert_eq!(db.get(id).unwrap().body, draft.body);
     assert!(db.get(id).unwrap().to.is_empty());
 }
+
+#[test]
+fn search_phrases_negation_and_alternatives() {
+    let db = db();
+    db.import(DEMO).unwrap();
+    let count = |q| db.list("inbox", q, 0).unwrap().len();
+    assert_eq!(count("de:clara | de:ines"), 2);
+    assert_eq!(count("de:clara | de:ines -texto:estación"), 1);
+    assert_eq!(count("-de:clara -es:destacado"), 4);
+    assert_eq!(count("asunto:\"costa norte\""), 1);
+    assert_eq!(count("\"norte costa\""), 0);
+    assert_eq!(count("con:adjunto -asunto:costa"), 0);
+    assert_eq!(count("texto:\"libro que elegimos\""), 1);
+}

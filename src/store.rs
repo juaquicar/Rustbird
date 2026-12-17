@@ -112,6 +112,11 @@ impl Store {
 
     fn insert(&self, raw: &[u8], m: &Mail, folder: &str) -> Result<Option<i64>> {
         let hash = blake3::hash(raw);
+        let recipient = if m.cc.is_empty() {
+            m.to.clone()
+        } else {
+            format!("{} · Cc {}", m.to, m.cc)
+        };
         let preview = m
             .body
             .chars()
@@ -122,7 +127,7 @@ impl Store {
             .join(" ");
         if self.0.exec("INSERT INTO mail(hash,folder,sender,recipient,subject,preview,stamp,seen,star,attached)
             VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(hash) DO NOTHING",
-            &[Bytes(hash.as_bytes()),Text(folder),Text(&m.sender),Text(&m.to),Text(&m.subject),Text(&preview),
+            &[Bytes(hash.as_bytes()),Text(folder),Text(&m.sender),Text(&recipient),Text(&m.subject),Text(&preview),
               Int(m.date),Int(i64::from(m.read || folder!="inbox")),Int(m.starred.into()),Int((!m.files.is_empty()).into())])?==0 {return Ok(None)}
         let id = self.0.last_id();
         self.0
@@ -132,7 +137,7 @@ impl Store {
             &[
                 Int(id),
                 Text(&m.sender),
-                Text(&m.to),
+                Text(&recipient),
                 Text(&m.subject),
                 Text(&m.body),
             ],
@@ -195,6 +200,16 @@ impl Store {
                 .ok_or_else(|| "Mensaje ya guardado".into())
         })
     }
+    pub fn mark_sent(&self, draft: i64) -> Result<()> {
+        if self.0.exec(
+            "UPDATE mail SET folder='sent' WHERE id=? AND folder='drafts'",
+            &[Int(draft)],
+        )? != 1
+        {
+            return Err("No se encontró el borrador enviado".into());
+        }
+        Ok(())
+    }
     pub fn receive(&self, raw: &[u8], read: bool, starred: bool) -> Result<bool> {
         let mut m = mail::parse(raw)?;
         m.read = read;
@@ -251,35 +266,77 @@ impl Store {
                 params.push(Text(folder))
             }
         }
-        let mut words = Vec::new();
         let lower = query.to_lowercase();
         if lower.len() > 2048 {
             return Err("Consulta demasiado larga".into());
         }
-        for word in lower.split_whitespace() {
-            match word {
-                "es:pendiente" | "is:unread" => sql.push_str(" AND seen=0"),
-                "es:leido" | "is:read" => sql.push_str(" AND seen=1"),
-                "con:adjunto" | "has:attachment" => sql.push_str(" AND attached=1"),
-                "sin:adjunto" => sql.push_str(" AND attached=0"),
-                "es:destacado" => sql.push_str(" AND star=1"),
-                _ => {
-                    let (field, value) = match word.split_once(':') {
-                        Some(("de" | "from", s)) => ("sender:", s),
-                        Some(("asunto" | "subject", s)) => ("subject:", s),
-                        Some(("para" | "to", s)) => ("recipient:", s),
-                        _ => ("", word),
-                    };
-                    if value.chars().any(char::is_alphanumeric) {
-                        words.push(format!("{field}\"{}\"*", value.replace('"', "\"\"")));
-                    }
+        // Quote user terms for FTS5, including phrases. Boolean operators are
+        // generated here, never interpreted directly from the input.
+        let mut groups = Vec::new();
+        let mut include = Vec::new();
+        let mut exclude = Vec::new();
+        let mut quoted = false;
+        for word in lower
+            .split(|ch: char| {
+                if ch == '"' {
+                    quoted = !quoted;
+                }
+                ch.is_whitespace() && !quoted
+            })
+            .filter(|s| !s.is_empty())
+        {
+            if word == "|" {
+                if !include.is_empty() {
+                    groups.push(include.join(" AND "));
+                    include.clear();
+                }
+                continue;
+            }
+            let (negative, term) = word.strip_prefix('-').map_or((false, word), |v| (true, v));
+            let flag = match term {
+                "es:pendiente" | "is:unread" => Some(("seen", false)),
+                "es:leido" | "es:leído" | "is:read" => Some(("seen", true)),
+                "con:adjunto" | "has:attachment" => Some(("attached", true)),
+                "sin:adjunto" => Some(("attached", false)),
+                "es:destacado" => Some(("star", true)),
+                _ => None,
+            };
+            if let Some((field, on)) = flag {
+                sql.push_str(&format!(" AND {field}={}", u8::from(on != negative)));
+                continue;
+            }
+            let (field, value) = match term.split_once(':') {
+                Some(("de" | "from", s)) => ("sender:", s),
+                Some(("asunto" | "subject", s)) => ("subject:", s),
+                Some(("para" | "to", s)) => ("recipient:", s),
+                Some(("texto" | "body", s)) => ("body:", s),
+                _ => ("", term),
+            };
+            if value.chars().any(char::is_alphanumeric) {
+                let prefix = if value.ends_with('"') { "" } else { "*" };
+                let term = format!(
+                    "{field}\"{}\"{prefix}",
+                    value.trim_matches('"').replace('"', "\"\"")
+                );
+                if negative {
+                    exclude.push(term)
+                } else {
+                    include.push(term)
                 }
             }
         }
-        let expression = words.join(" AND ");
+        if !include.is_empty() {
+            groups.push(include.join(" AND "));
+        }
+        let expression = groups.join(" OR ");
+        let negative = exclude.join(" OR ");
         if !expression.is_empty() {
             sql.push_str(" AND id IN (SELECT rowid FROM search WHERE search MATCH ?)");
             params.push(Text(&expression));
+        }
+        if !negative.is_empty() {
+            sql.push_str(" AND id NOT IN (SELECT rowid FROM search WHERE search MATCH ?)");
+            params.push(Text(&negative));
         }
         sql.push_str(" ORDER BY stamp DESC,id DESC LIMIT ? OFFSET ?");
         params.extend([Int(PAGE + 1), Int(page.saturating_mul(PAGE))]);
