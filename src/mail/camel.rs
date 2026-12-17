@@ -11,13 +11,17 @@ struct Bytes {
     data: *const u8,
     len: u32,
 }
-#[link(name = "libcamel-1.2.so.64", kind = "dylib", modifiers = "+verbatim")]
-#[link(name = "libgobject-2.0.so.0", kind = "dylib", modifiers = "+verbatim")]
 #[link(name = "libglib-2.0.so.0", kind = "dylib", modifiers = "+verbatim")]
 unsafe extern "C" {
-    fn g_object_unref(o: P);
     fn g_free(p: P);
+}
+#[link(name = "libgobject-2.0.so.0", kind = "dylib", modifiers = "+verbatim")]
+unsafe extern "C" {
+    fn g_object_unref(o: P);
     fn g_type_check_instance_is_a(o: P, t: usize) -> i32;
+}
+#[link(name = "libcamel-1.2.so.64", kind = "dylib", modifiers = "+verbatim")]
+unsafe extern "C" {
     fn camel_stream_mem_new_with_buffer(buf: *const u8, len: usize) -> P;
     fn camel_stream_mem_new() -> P;
     fn camel_stream_mem_get_byte_array(s: P) -> *const Bytes;

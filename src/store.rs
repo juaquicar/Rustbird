@@ -124,14 +124,13 @@ impl Store {
     pub fn save(&self, raw: &[u8], folder: &str, replace_draft: Option<i64>) -> Result<i64> {
         let m = mail::parse(raw)?;
         self.0.write(|| {
-            if let Some(id) = replace_draft {
-                if self.0.exec(
+            if let Some(id) = replace_draft
+                && self.0.exec(
                     "DELETE FROM mail WHERE id=? AND folder='drafts'",
                     &[Int(id)],
                 )? == 0
-                {
-                    return Err("El borrador ha cambiado en otra ventana".into());
-                }
+            {
+                return Err("El borrador ha cambiado en otra ventana".into());
             }
             self.insert(raw, &m, folder)?
                 .ok_or_else(|| "Mensaje ya guardado".into())
