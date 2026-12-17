@@ -1,6 +1,7 @@
 //! IMAP LIST names are protocol identifiers. Keep them byte-for-byte, and
 //! decode modified UTF-7 only for the path presented to the user.
-use super::{Account, Result, command, imap, line};
+use super::{Account, Result, Store, command, flags, imap, line};
+use crate::sqlite::Value::{Int, Text};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD},
@@ -150,15 +151,42 @@ pub(super) fn list(
     account: &Account,
 ) -> Result<Vec<(String, String)>> {
     imap::authenticate(io, account)?;
-    command(io, "R2 LIST \"\" \"*\"")?;
-    let mut folders = Vec::new();
+    let rows = discover(io, 2)?;
+    let _ = command(io, "END LOGOUT");
     let mut seen = HashSet::new();
+    Ok(rows
+        .into_iter()
+        .filter(|item| item.selectable && seen.insert(item.wire.clone()))
+        .map(Listing::names)
+        .collect())
+}
+
+struct Listing {
+    wire: String,
+    separator: Option<char>,
+    selectable: bool,
+    children: bool,
+}
+
+impl Listing {
+    fn names(self) -> (String, String) {
+        let decoded = decode(&self.wire).unwrap_or_else(|| self.wire.clone());
+        let path = match self.separator {
+            Some(ch) => decoded.replace(ch, " / "),
+            None => decoded,
+        };
+        (self.wire, path)
+    }
+}
+
+fn discover(io: &mut BufReader<impl Read + Write>, tag: usize) -> Result<Vec<Listing>> {
+    command(io, &format!("R{tag} LIST \"\" \"*\""))?;
+    let mut folders = Vec::new();
     let mut total = 0;
     for _ in 0..8192 {
         let row = line(io, 8192)?;
         let upper = row.to_ascii_uppercase();
-        if imap::done(&upper, 2)? {
-            let _ = command(io, "END LOGOUT");
+        if imap::done(&upper, tag)? {
             return Ok(folders);
         }
         total += row.len();
@@ -186,25 +214,234 @@ pub(super) fn list(
         };
         let mut wire = name(io, input.trim_start())?;
         total += wire.len();
-        if !valid(&wire)
-            || flags.split_ascii_whitespace().any(|f| {
-                f.eq_ignore_ascii_case("\\Noselect") || f.eq_ignore_ascii_case("\\NonExistent")
-            })
-        {
+        if !valid(&wire) {
             continue;
         }
         if wire.eq_ignore_ascii_case("INBOX") {
             wire = "INBOX".to_owned();
         }
-        if !seen.insert(wire.clone()) {
-            continue;
-        }
-        let decoded = decode(&wire).unwrap_or_else(|| wire.clone());
-        let path = match separator {
-            Some(ch) => decoded.replace(ch, " / "),
-            None => decoded,
+        let has = |flag| {
+            flags
+                .split_ascii_whitespace()
+                .any(|f| f.eq_ignore_ascii_case(flag))
         };
-        folders.push((wire, path));
+        folders.push(Listing {
+            wire,
+            separator,
+            selectable: !has("\\Noselect") && !has("\\NonExistent"),
+            children: has("\\HasChildren"),
+        });
     }
     Err("Demasiadas carpetas IMAP".into())
 }
+
+// RFC 3501 modified UTF-7 uses one shift per run of non-ASCII characters,
+// big-endian UTF-16 code units, no padding, and ',' in place of '/'.
+fn encode(name: &str) -> Result<String> {
+    if !remote_name(name)
+        || name.trim().is_empty()
+        || name.trim() != name
+        || name.contains('/')
+        || matches!(name, "." | "..")
+    {
+        return Err("Escribe un nombre de carpeta IMAP de primer nivel válido".into());
+    }
+    let mut wire = String::new();
+    let mut bytes = Vec::new();
+    let flush = |wire: &mut String, bytes: &mut Vec<u8>| {
+        if !bytes.is_empty() {
+            wire.push('&');
+            wire.push_str(&STANDARD_NO_PAD.encode(&*bytes).replace('/', ","));
+            wire.push('-');
+            bytes.clear();
+        }
+    };
+    for ch in name.chars() {
+        if ch.is_ascii() {
+            flush(&mut wire, &mut bytes);
+            wire.push(ch);
+            if ch == '&' {
+                wire.push('-');
+            }
+        } else {
+            for unit in ch.encode_utf16(&mut [0; 2]) {
+                bytes.extend(unit.to_be_bytes());
+            }
+        }
+    }
+    flush(&mut wire, &mut bytes);
+    if wire.len() > MAX_NAME || name.len() > 4000 {
+        return Err(INVALID.into());
+    }
+    Ok(wire)
+}
+
+impl Account {
+    pub fn create_imap_folder(&self, db: &Store, name: &str) -> Result<String> {
+        let wire = encode(name)?;
+        create(&mut self.connect_imap()?, self, db, &wire)
+    }
+
+    pub fn rename_imap_folder(&self, db: &Store, local_key: &str, name: &str) -> Result<String> {
+        let wire = encode(name)?;
+        let old = db.wire_name(&self.imap, local_key)?.ok_or(INVALID)?;
+        let folder = Mailbox::remote(&old, local_key)?;
+        if wire == old {
+            return Err("Escribe un nombre de carpeta diferente".into());
+        }
+        rename(&mut self.connect_imap()?, self, db, folder, &wire)
+    }
+}
+
+fn create(
+    io: &mut BufReader<impl Read + Write>,
+    account: &Account,
+    db: &Store,
+    wire: &str,
+) -> Result<String> {
+    imap::authenticate(io, account)?;
+    let rows = discover(io, 2)?;
+    if rows
+        .iter()
+        .any(|r| r.wire == wire || r.separator.is_some_and(|sep| wire.contains(sep)))
+    {
+        return Err("Elige otro nombre de primer nivel que no exista en el servidor".into());
+    }
+    imap::imap(io, 3, &format!("CREATE {}", quoted_remote(wire)?))
+        .map_err(|_| "Creación sin confirmar. Consulta la lista de carpetas antes de repetirla")?;
+    let warning = "Carpeta creada. Vuelve a buscar carpetas IMAP para añadirla al perfil";
+    let created = discover(io, 4)
+        .map_err(|_| warning)?
+        .into_iter()
+        .find(|r| r.selectable && r.wire == wire)
+        .ok_or(warning)?;
+    let _ = command(io, "END LOGOUT");
+    if db
+        .map_folders(&account.imap, &[created.names()])
+        .map_err(|_| warning)?
+        != 1
+    {
+        return Err(warning.into());
+    }
+    Ok("Carpeta creada en IMAP y añadida al perfil".into())
+}
+
+fn rename(
+    io: &mut BufReader<impl Read + Write>,
+    account: &Account,
+    db: &Store,
+    old: Mailbox,
+    wire: &str,
+) -> Result<String> {
+    flags::init(db)?;
+    let conn = db.connection();
+    let title = format!("IMAP/{}", decode(wire).ok_or(INVALID)?);
+    let server = imap::server_key(account)?;
+    if !conn
+        .query(
+            "SELECT 1 FROM imap_folders WHERE server=? AND wire=?
+             UNION ALL SELECT 1 FROM local_folders WHERE name=? AND key!=?",
+            &[
+                Text(&account.imap),
+                Text(wire),
+                Text(&title),
+                Text(old.local),
+            ],
+            |_| (),
+        )?
+        .is_empty()
+    {
+        return Err("Ya hay una carpeta con este nombre en el perfil".into());
+    }
+    imap::authenticate(io, account)?;
+    let rows = discover(io, 2)?;
+    let current = rows
+        .iter()
+        .find(|r| r.wire == old.wire && r.selectable)
+        .ok_or(INVALID)?;
+    // RENAME also renames descendants, including non-selectable names.
+    // Avoid a hidden subtree change when only one folder was confirmed.
+    if current.children
+        || rows.iter().any(|r| r.wire == wire)
+        || current.separator.is_some_and(|sep| {
+            let prefix = format!("{}{sep}", old.wire);
+            old.wire.contains(sep)
+                || wire.contains(sep)
+                || rows.iter().any(|r| r.wire.starts_with(&prefix))
+        })
+    {
+        return Err("Elige una carpeta de primer nivel sin subcarpetas y un nombre libre".into());
+    }
+    let info = imap::imap(io, 3, &old.select(false))?;
+    let validity = imap::validity(&info)?.ok_or(flags::STALE)?;
+    if !conn
+        .query(
+            "SELECT 1 FROM imap_links WHERE server=? AND account=? AND folder=?
+             AND mailbox=? AND validity!=? LIMIT 1",
+            &[
+                Text(server),
+                Text(&account.email),
+                Text(old.local),
+                Text(old.wire),
+                Int(validity.into()),
+            ],
+            |_| (),
+        )?
+        .is_empty()
+    {
+        return Err(flags::STALE.into());
+    }
+    let target = Mailbox::remote(wire, old.local)?;
+    let old_key = imap::cursor_key(account, validity, &old)?;
+    let new_key = imap::cursor_key(account, validity, &target)?;
+    let cmd = format!(
+        "RENAME {} {}",
+        quoted_remote(old.wire)?,
+        quoted_remote(wire)?
+    );
+    let uncertain =
+        "Cambio de nombre sin confirmar. Comprueba las carpetas del servidor antes de repetirlo";
+    imap::imap(io, 4, &cmd).map_err(|_| uncertain)?;
+    let _ = command(io, "END LOGOUT");
+    let cache_error = "Nombre cambiado en el servidor. No se pudo actualizar la carpeta local. Vuelve a buscar carpetas IMAP";
+    conn.write(|| {
+        let changed = conn.exec(
+            "UPDATE imap_folders SET wire=? WHERE key=? AND server=? AND wire=?",
+            &[
+                Text(wire),
+                Text(old.local),
+                Text(&account.imap),
+                Text(old.wire),
+            ],
+        )?;
+        if changed != 1 {
+            return Err(INVALID.into());
+        }
+        conn.exec(
+            "UPDATE local_folders SET name=? WHERE key=?",
+            &[Text(&title), Text(old.local)],
+        )?;
+        conn.exec(
+            "UPDATE imap_links SET mailbox=?
+             WHERE server=? AND account=? AND folder=? AND mailbox=?",
+            &[
+                Text(wire),
+                Text(server),
+                Text(&account.email),
+                Text(old.local),
+                Text(old.wire),
+            ],
+        )?;
+        conn.exec(
+            "UPDATE settings SET key=? WHERE key=?",
+            &[Text(&new_key), Text(&old_key)],
+        )?;
+        Ok(())
+    })
+    .map_err(|_| cache_error)?;
+    Ok("Nombre actualizado en la carpeta IMAP y en el perfil".into())
+}
+
+#[cfg(test)]
+#[path = "folder_tests.rs"]
+mod tests;

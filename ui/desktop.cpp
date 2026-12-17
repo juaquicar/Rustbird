@@ -111,6 +111,9 @@ QPushButton *button(QString text, QString glyph = {}, QString style = {}, QStrin
 #include "feeds.inc"
 #include "rules.inc"
 #include "preferences.inc"
+#include "oauth.inc"
+#include "accounts.inc"
+#include "mailbox.inc"
 #include "saved.inc"
 
 const QStringList tagColors = {"#c23b3b", "#cb6407", "#208257", "#1966d5", "#8a51c1"};
@@ -286,7 +289,7 @@ class Window : public QWidget {
     QPlainTextEdit *body = new QPlainTextEdit;
     QComboBox *files = new QComboBox;
     QWidget *downloads = new QWidget;
-    QTimer debounce, checkMail;
+    QTimer debounce, checkMail, checkIdle;
     int timerProfile = 0;
     void notify(QString cmd) { events.enqueue({{"cmd", cmd}}); }
     void watch(QPushButton *b, QString cmd) {
@@ -318,6 +321,12 @@ class Window : public QWidget {
         for (auto item : list->selectedItems())
             ids << item->data(Qt::UserRole).toJsonObject()["id"].toVariant().toLongLong();
         return ids;
+    }
+    void remoteMove(bool trash = false) {
+        Array ids;
+        for (auto id : selectedIds())
+            ids.append(id);
+        events.enqueue({{"cmd", trash ? "remote-trash" : "remote-move"}, {"ids", ids}});
     }
     void bulk(QString operation, QString target = {}, bool enabled = false) {
         Array ids;
@@ -524,9 +533,23 @@ class Window : public QWidget {
         };
         action("Nuevo mensaje", "compose");
         action("Recibir mensajes anteriores", "older");
+        action("Recibir en todas las cuentas…", "check-profiles");
         action("Importar correo…", "import");
         action("Importar perfil o Maildir…", "import-tree");
         action("Carpetas del servidor IMAP…", "remote");
+        auto server = options->addMenu("Acciones en el servidor IMAP");
+        server->addAction("Recibir en todas las carpetas…", this,
+                          [this] { notify("check-folders"); });
+        server->addAction("Descargar historial de esta carpeta…", this,
+                          [this] { notify("history"); });
+        server->addAction("Sincronizar marcas de esta carpeta…", this,
+                          [this] { notify("reconcile"); });
+        server->addAction("Mover selección en el servidor…", this, [this] { remoteMove(); });
+        server->addAction("Mover a la papelera IMAP…", this, [this] { remoteMove(true); });
+        server->addAction("Crear carpeta en el servidor…", this,
+                          [this] { notify("remote-create"); });
+        server->addAction("Renombrar carpeta seleccionada…", this,
+                          [this] { notify("remote-rename"); });
         options->addSeparator();
         options->addAction("Vista vertical con tarjetas", this, [this] { layoutMode(false); });
         options->addAction("Vista clásica con filas", this, [this] { layoutMode(true); });
@@ -546,6 +569,14 @@ class Window : public QWidget {
         options->addSeparator();
         action("Añadir cuenta…", "add-account");
         action("Configurar cuenta…", "settings");
+        options->addAction("Olvidar credenciales…", this, [this] {
+            if (QMessageBox::question(
+                    this, "Olvidar credenciales",
+                    "¿Cerrar la sesión de esta cuenta y eliminar sus credenciales del llavero?",
+                    QMessageBox::Yes | QMessageBox::Cancel,
+                    QMessageBox::Cancel) == QMessageBox::Yes)
+                notify("forget");
+        });
         action("Salir", "close");
         menuButton->setMenu(options);
         row->addWidget(menuButton);
@@ -563,6 +594,9 @@ class Window : public QWidget {
         accountMenu->setMenu(accounts);
         accountMenu->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         col->addWidget(accountMenu);
+        auto unified = button("  Bandeja unificada", "inbox", "nav");
+        watch(unified, "unified");
+        col->addWidget(unified);
         col->addSpacing(5);
         for (auto item : standardFolders) {
             auto pair = item.toArray();
@@ -716,7 +750,9 @@ class Window : public QWidget {
             context.addSeparator();
             moveTargets->setTitle("Mover a…");
             context.addMenu(moveTargets);
-            context.addAction("Mover a la papelera", this, [this] { bulk("trash"); });
+            context.addAction("Mover en el servidor IMAP…", this, [this] { remoteMove(); });
+            context.addAction("Mover a la papelera IMAP…", this, [this] { remoteMove(true); });
+            context.addAction("Mover a la papelera local", this, [this] { bulk("trash"); });
             context.exec(list->viewport()->mapToGlobal(p));
         });
         list->setUniformItemSizes(true);
@@ -863,6 +899,10 @@ class Window : public QWidget {
             if (!QApplication::activeModalWidget())
                 events.enqueue({{"cmd", "auto-sync"}, {"profile", timerProfile}});
         });
+        connect(&checkIdle, &QTimer::timeout, this, [this] {
+            if (!QApplication::activeModalWidget() && events.isEmpty())
+                events.enqueue({{"cmd", "tick"}, {"profile", timerProfile}});
+        });
         setWindowTitle("Rustbird");
         setObjectName("window");
         QPixmap logo;
@@ -951,6 +991,9 @@ class Window : public QWidget {
     }
     void schedule(const Obj &o) {
         checkMail.stop();
+        checkIdle.stop();
+        if (o["watch"].toBool())
+            checkIdle.start(1000);
         timerProfile = o["profile"].toInt();
         const int minutes = o["minutes"].toInt();
         if (minutes >= 5 && minutes <= 60)
@@ -1082,55 +1125,6 @@ class Window : public QWidget {
         notice->setTextInteractionFlags(Qt::TextSelectableByMouse);
         notice->setText(s);
         notice->setVisible(!s.isEmpty());
-    }
-    Obj settings(const Obj &o) {
-        QDialog dialog(this);
-        dialog.setWindowTitle("Mi cuenta");
-        dialog.setMinimumWidth(540);
-        auto col = boxLayout<Col>(&dialog, 26, 24, 14);
-        col->addWidget(label(o["new"].toBool() ? "Añadir cuenta" : "Cuenta de correo", "title"));
-        auto form = new QFormLayout;
-        form->setSpacing(10);
-        QLineEdit email(str(o, "email")), imap(str(o, "imap")), smtp(str(o, "smtp")), pass;
-        email.setPlaceholderText("nombre@ejemplo.es");
-        email.setReadOnly(o["locked"].toBool());
-        imap.setPlaceholderText("imap.ejemplo.es:993");
-        smtp.setPlaceholderText("smtp.ejemplo.es:465");
-        pass.setEchoMode(QLineEdit::Password);
-        QCheckBox oauth("Usar token de acceso OAuth2 (XOAUTH2)");
-        auto credential = label();
-        connect(&oauth, &QCheckBox::toggled, &dialog, [&](bool on) {
-            pass.clear();
-            credential->setText(on ? "Token" : "Contraseña");
-            pass.setPlaceholderText(on ? "Token de acceso sin el prefijo Bearer"
-                                       : "Solo para esta sesión");
-        });
-        credential->setText("Contraseña");
-        pass.setPlaceholderText("Solo para esta sesión");
-        oauth.setChecked(o["oauth"].toBool());
-        form->addRow("Correo", &email);
-        form->addRow("Entrante", &imap);
-        form->addRow("Saliente", &smtp);
-        form->addRow(&oauth);
-        form->addRow(credential, &pass);
-        col->addLayout(form);
-        auto help =
-            label("IMAP 993 o 143 · POP3 995 o 110 · SMTP 465 o 587\nSe usa tu correo como "
-                  "usuario. La contraseña o el token se descartan al salir o al cambiar de cuenta.",
-                  "muted");
-        help->setWordWrap(true);
-        help->setMinimumHeight(72);
-        col->addWidget(help);
-        auto ok = button("Guardar cuenta", {}, "primary");
-        col->addWidget(ok);
-        connect(ok, &QPushButton::clicked, &dialog, &QDialog::accept);
-        if (!dialog.exec())
-            return {};
-        return {{"email", email.text().trimmed()},
-                {"imap", imap.text().trimmed()},
-                {"smtp", smtp.text().trimmed()},
-                {"oauth", oauth.isChecked()},
-                {"password", pass.text()}};
     }
     Obj compose(const Obj &o) {
         Composer dialog(this);
@@ -1280,8 +1274,40 @@ extern "C" const char *rustbird_ui(const char *command, const char *input) {
     else if (cmd == "status")
         win->status(str(o, "text"));
     else if (cmd == "settings")
-        answer = win->settings(o);
-    else if (cmd == "contacts")
+        answer = accountDialog(win.get(), o);
+    else if (cmd == "confirm-history") {
+        auto prompt = QMessageBox(QMessageBox::Question, "Historial IMAP",
+                                  "¿Descargar todo el historial pendiente de esta carpeta? Puede "
+                                  "ocupar mucho espacio en disco.",
+                                  QMessageBox::Yes | QMessageBox::Cancel, win.get());
+        prompt.setDefaultButton(QMessageBox::Cancel);
+        answer = {{"ok", prompt.exec() == QMessageBox::Yes}};
+    } else if (cmd == "batch-progress")
+        answer = batchProgress(win.get(), o);
+    else if (cmd == "batch-result")
+        batchResult(win.get(), o);
+    else if (cmd == "unified")
+        answer = unifiedDialog(win.get(), o);
+    else if (cmd == "server-action")
+        answer = serverDialog(win.get(), o);
+    else if (cmd == "oauth")
+        answer = oauthDialog(win.get(), o);
+    else if (cmd == "keyring") {
+        static QPointer<QProgressDialog> popup;
+        if (!o["show"].toBool()) {
+            delete popup.data();
+        } else {
+            if (!popup) {
+                popup = new QProgressDialog("Accediendo al llavero de Ubuntu…", "Cancelar", 0, 0,
+                                            win.get());
+                popup->setWindowModality(Qt::ApplicationModal);
+                popup->setMinimumDuration(0);
+                popup->show();
+            }
+            app.processEvents();
+            answer = {{"cancelled", !popup || popup->wasCanceled()}};
+        }
+    } else if (cmd == "contacts")
         answer = contactsDialog(win.get(), o);
     else if (cmd == "source") {
         QDialog dlg(win.get());

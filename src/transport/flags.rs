@@ -6,7 +6,8 @@ use crate::sqlite::Value::{Int, Text};
 use std::io::{BufReader, Read, Write};
 
 const MISSING: &str = "El mensaje no tiene un vínculo IMAP con esta cuenta y carpeta";
-const STALE: &str = "Ha cambiado UIDVALIDITY. El vínculo IMAP del mensaje ya no es válido";
+pub(super) const STALE: &str =
+    "Ha cambiado UIDVALIDITY. El vínculo IMAP del mensaje ya no es válido";
 const NO_FLAGS: &str = "El servidor no confirmó el UID y las marcas del mensaje";
 
 pub(super) fn init(db: &Store) -> Result<()> {
@@ -18,7 +19,53 @@ pub(super) fn init(db: &Store) -> Result<()> {
             UNIQUE(server, account, mailbox, validity, uid))",
         &[],
     )?;
+    // Rules can change a newly received message immediately. Track the two
+    // sides separately so the first automatic pass never exports a rule.
+    db.connection().exec(
+        "CREATE TABLE IF NOT EXISTS imap_baselines(
+            id INTEGER PRIMARY KEY REFERENCES imap_links(id) ON DELETE CASCADE,
+            local_seen INTEGER NOT NULL, local_star INTEGER NOT NULL,
+            remote_seen INTEGER NOT NULL, remote_star INTEGER NOT NULL)",
+        &[],
+    )?;
     Ok(())
+}
+
+pub(super) fn remember(db: &Store, id: i64, remote: Flags) -> Result<()> {
+    let rows = db.connection().exec(
+        "INSERT OR REPLACE INTO imap_baselines
+         SELECT id,seen,star,?,? FROM mail WHERE id=?",
+        &[Int(remote.read.into()), Int(remote.starred.into()), Int(id)],
+    )?;
+    if rows != 1 {
+        return Err(MISSING.into());
+    }
+    Ok(())
+}
+
+/// COPYUID can establish a destination link ahead of the download cursor.
+/// Skip the known UID individually so intervening mail is still downloaded.
+pub(super) fn known(
+    db: &Store,
+    account: &Account,
+    mailbox: &Mailbox,
+    validity: u32,
+    uid: u32,
+) -> Result<bool> {
+    let rows = db.connection().query(
+        "SELECT 1 FROM imap_links WHERE server=? AND account=? AND mailbox=?
+         AND folder=? AND validity=? AND uid=?",
+        &[
+            Text(imap::server_key(account)?),
+            Text(&account.email),
+            Text(mailbox.wire),
+            Text(mailbox.local),
+            Int(validity.into()),
+            Int(uid.into()),
+        ],
+        |_| (),
+    )?;
+    Ok(!rows.is_empty())
 }
 
 // Only called after a new insert. A duplicate (including a local import)
@@ -30,27 +77,30 @@ pub(super) fn record(
     raw: &[u8],
     validity: u32,
     uid: u32,
+    remote: Flags,
 ) -> Result<()> {
     let id = db.received_id(raw, mailbox.local)?.ok_or(MISSING)?;
     // Inbox rules may already have moved the new message. Keep the original
     // destination so the link stays inactive until the message is restored.
-    let linked = db.connection().exec(
-        "INSERT INTO imap_links(id,server,account,mailbox,folder,validity,uid)
-         VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
-        &[
-            Int(id),
-            Text(imap::server_key(account)?),
-            Text(&account.email),
-            Text(mailbox.wire),
-            Text(mailbox.local),
-            Int(validity.into()),
-            Int(uid.into()),
-        ],
-    )?;
-    if linked != 1 {
-        return Err("No se pudo asociar el correo a un UID IMAP único".into());
-    }
-    Ok(())
+    db.connection().write(|| {
+        let linked = db.connection().exec(
+            "INSERT INTO imap_links(id,server,account,mailbox,folder,validity,uid)
+             VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
+            &[
+                Int(id),
+                Text(imap::server_key(account)?),
+                Text(&account.email),
+                Text(mailbox.wire),
+                Text(mailbox.local),
+                Int(validity.into()),
+                Int(uid.into()),
+            ],
+        )?;
+        if linked != 1 {
+            return Err("No se pudo asociar el correo a un UID IMAP único".into());
+        }
+        remember(db, id, remote)
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,15 +109,40 @@ pub(super) struct Flags {
     pub(super) starred: bool,
 }
 
+pub(super) fn permissions(info: &[String]) -> Result<Flags> {
+    let writable = imap::writable(info, 2);
+    let mut allowed = Flags {
+        read: writable,
+        starred: writable,
+    };
+    for row in info
+        .iter()
+        .filter_map(|s| s.strip_prefix("* OK [PERMANENTFLAGS"))
+    {
+        let flags = row
+            .strip_prefix(" (")
+            .and_then(|s| s.split_once(")]"))
+            .ok_or("PERMANENTFLAGS incorrecto")?
+            .0;
+        allowed.read &= flags.split_ascii_whitespace().any(|f| f == "\\SEEN");
+        allowed.starred &= flags.split_ascii_whitespace().any(|f| f == "\\FLAGGED");
+    }
+    Ok(allowed)
+}
+
 impl Flags {
     pub(super) fn parse(line: &str, uid: u32) -> Result<Option<Self>> {
+        Ok(Self::from_fetch(line)?.and_then(|(found, flags)| (found == uid).then_some(flags)))
+    }
+
+    pub(super) fn from_fetch(line: &str) -> Result<Option<(u32, Self)>> {
         let Some((seq, attrs)) = line
             .strip_prefix("* ")
             .and_then(|s| s.split_once(" FETCH ("))
         else {
             return Ok(None);
         };
-        if !seq.parse::<u32>().is_ok_and(|n| n > 0) {
+        if imap::positive(seq).is_none() {
             return Err(NO_FLAGS.into());
         }
         let attrs = attrs.strip_suffix(')').ok_or(NO_FLAGS)?;
@@ -85,28 +160,32 @@ impl Flags {
         let mut words = before
             .split_ascii_whitespace()
             .chain(after.split_ascii_whitespace());
-        if !words.any(|s| s == "UID") || words.next().and_then(|s| s.parse().ok()) != Some(uid) {
+        if !words.any(|s| s == "UID") {
             return Ok(None);
         }
+        let uid = words.next().and_then(imap::positive).ok_or(NO_FLAGS)?;
         if words.any(|s| s == "UID" || s == "FLAGS") {
             return Err(NO_FLAGS.into());
         }
         let has = |name| flags.split_ascii_whitespace().any(|s| s == name);
-        Ok(Some(Self {
-            read: has("\\SEEN"),
-            starred: has("\\FLAGGED"),
-        }))
+        Ok(Some((
+            uid,
+            Self {
+                read: has("\\SEEN"),
+                starred: has("\\FLAGGED"),
+            },
+        )))
     }
 }
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Link {
-    id: i64,
-    wire: String,
-    folder: String,
-    validity: u32,
-    uid: u32,
-    local: Flags,
+    pub(super) id: i64,
+    pub(super) wire: String,
+    pub(super) folder: String,
+    pub(super) validity: u32,
+    pub(super) uid: u32,
+    pub(super) local: Flags,
 }
 
 impl Link {
@@ -147,7 +226,7 @@ impl Link {
         result.into_iter().next().ok_or_else(|| MISSING.into())
     }
 
-    fn check_local(&self, db: &Store, account: &Account) -> Result<()> {
+    pub(super) fn check_local(&self, db: &Store, account: &Account) -> Result<()> {
         if Self::load(db, account, self.id)? != *self {
             return Err("El mensaje local ha cambiado. Vuelve a comprobar sus marcas".into());
         }
@@ -170,19 +249,14 @@ impl Link {
         if imap::validity(&info)? != Some(self.validity) {
             return Err(STALE.into());
         }
-        if writable && !info.iter().any(|s| s.starts_with("R2 OK [READ-WRITE]")) {
+        if writable && !imap::writable(&info, 2) {
             return Err("El servidor no permite cambiar marcas en esta carpeta".into());
         }
         let current = self.read(io, 3)?;
-        if writable
-            && let Some(allowed) = info
-                .iter()
-                .find_map(|s| s.strip_prefix("* OK [PERMANENTFLAGS ("))
-        {
-            let (flags, _) = allowed.split_once(")]").ok_or(NO_FLAGS)?;
-            let can_store = |name| flags.split_ascii_whitespace().any(|s| s == name);
-            if (self.local.read != current.read && !can_store("\\SEEN"))
-                || (self.local.starred != current.starred && !can_store("\\FLAGGED"))
+        if writable {
+            let allowed = permissions(&info)?;
+            if (self.local.read != current.read && !allowed.read)
+                || (self.local.starred != current.starred && !allowed.starred)
             {
                 return Err(
                     "El servidor no permite guardar estas marcas de forma permanente".into(),
@@ -214,6 +288,7 @@ impl Link {
     ) -> Result<()> {
         let remote = self.open(io, account, false)?;
         let _ = command(io, "END LOGOUT");
+        init(db)?;
         db.connection().write(|| {
             self.check_local(db, account)?;
             db.connection().exec(
@@ -224,7 +299,7 @@ impl Link {
                     Int(self.id),
                 ],
             )?;
-            Ok(())
+            remember(db, self.id, remote)
         })
     }
 
@@ -234,6 +309,7 @@ impl Link {
         db: &Store,
         account: &Account,
     ) -> Result<()> {
+        init(db)?;
         let remote = self.open(io, account, true)?;
         self.check_local(db, account)?;
         let mut tag = 4;
@@ -263,6 +339,9 @@ impl Link {
             return Err("El servidor no confirmó el cambio de marcas".into());
         }
         let _ = command(io, "END LOGOUT");
-        Ok(())
+        db.connection().write(|| {
+            self.check_local(db, account)?;
+            remember(db, self.id, self.local)
+        })
     }
 }

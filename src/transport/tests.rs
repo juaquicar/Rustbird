@@ -3,18 +3,18 @@ use std::{
     io::{self, Cursor},
     path::Path,
 };
-struct Script {
+pub(super) struct Script {
     input: Cursor<Vec<u8>>,
     output: Vec<u8>,
 }
 impl Script {
-    fn new(s: &str) -> Self {
+    pub(super) fn new(s: &str) -> Self {
         Self {
             input: Cursor::new(s.as_bytes().into()),
             output: vec![],
         }
     }
-    fn log(&self) -> String {
+    pub(super) fn log(&self) -> String {
         String::from_utf8(self.output.clone()).unwrap()
     }
 }
@@ -31,7 +31,7 @@ impl Write for Script {
         Ok(())
     }
 }
-fn account() -> Account {
+pub(super) fn account() -> Account {
     Account {
         email: "a@example.org".into(),
         oauth: false,
@@ -573,12 +573,12 @@ fn smtp_long_access_tokens_use_a_continuation_and_can_be_replaced() {
     assert!(io.log().contains(&a.sasl_response()));
 }
 
-const FLAGS_AUTH: &str = "* CAPABILITY IMAP4rev1\r\nR0 OK\r\nR1 OK\r\n";
-const FLAGS_SELECT: &str = "* OK [UIDVALIDITY 13] mailbox\r\nR2 OK [READ-WRITE]\r\n";
+pub(super) const FLAGS_AUTH: &str = "* CAPABILITY IMAP4rev1\r\nR0 OK\r\nR1 OK\r\n";
+pub(super) const FLAGS_SELECT: &str = "* OK [UIDVALIDITY 13] mailbox\r\nR2 OK [READ-WRITE]\r\n";
 const FLAGS_FETCH: &str = "* 1 FETCH (UID 42 FLAGS (\\Seen \\Answered Important))\r\nR3 OK\r\n";
 const LINK_RAW: &str = "Subject: Marcas\r\n\r\ntexto";
 
-fn receive_link(db: &Store, a: &Account, mailbox: folders::Mailbox, uid: u32) -> i64 {
+pub(super) fn receive_link(db: &Store, a: &Account, mailbox: folders::Mailbox, uid: u32) -> i64 {
     let mut io = Script::new(&format!(
         "{FLAGS_AUTH}* OK [UIDVALIDITY 13] ok\r\nR2 OK\r\n* SEARCH {uid}\r\nR3 OK\r\n* 1 FETCH (UID {uid} FLAGS () BODY[] {{{}}}\r\n{LINK_RAW})\r\nR4 OK\r\n",
         LINK_RAW.len(),

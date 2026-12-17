@@ -1,5 +1,5 @@
 use super::{
-    Account, Report, Result, Store, TOKEN_REJECTED, command,
+    Account, AuthenticationRejected, Report, Result, Store, TOKEN_REJECTED, command,
     flags::{self, Flags},
     folders::Mailbox,
     line, parse_server, receive,
@@ -61,7 +61,10 @@ pub(super) fn imap(
     response(io, tag)
 }
 
-fn capabilities(io: &mut BufReader<impl Read + Write>, tag: usize) -> Result<Vec<String>> {
+pub(super) fn capabilities(
+    io: &mut BufReader<impl Read + Write>,
+    tag: usize,
+) -> Result<Vec<String>> {
     let response = imap(io, tag, "CAPABILITY")?;
     let caps = response
         .iter()
@@ -85,7 +88,7 @@ pub(super) fn authenticate(io: &mut BufReader<impl Read + Write>, account: &Acco
     let offers = |name| caps.iter().any(|s| s == name);
     let (mechanism, rejected) = if account.oauth {
         if !offers("AUTH=XOAUTH2") {
-            return Err("El servidor IMAP no ofrece XOAUTH2".into());
+            return Err(AuthenticationRejected("El servidor IMAP no ofrece XOAUTH2").into());
         }
         ("XOAUTH2", TOKEN_REJECTED)
     } else {
@@ -94,20 +97,38 @@ pub(super) fn authenticate(io: &mut BufReader<impl Read + Write>, account: &Acco
             "IMAP rechazó la autenticación. Revisa la cuenta y la contraseña de sesión",
         )
     };
+    let check_rejection = |row: &str| -> Result<()> {
+        if row.starts_with("R1 NO [UNAVAILABLE]") || row.starts_with("R1 NO [SERVERBUG]") {
+            return Err("Servicio de autenticación IMAP no disponible temporalmente".into());
+        }
+        if matches!(
+            row.strip_prefix("R1 ")
+                .and_then(|s| s.split_ascii_whitespace().next()),
+            Some("NO" | "BAD")
+        ) {
+            return Err(AuthenticationRejected(rejected).into());
+        }
+        Ok(())
+    };
     if account.oauth || offers("AUTH=PLAIN") {
         let token = account.sasl_response();
         if offers("SASL-IR") {
             command(io, &format!("R1 AUTHENTICATE {mechanism} {token}"))?;
         } else {
             command(io, &format!("R1 AUTHENTICATE {mechanism}"))?;
-            if line(io, MAX_LINE)?.trim_end() != "+" {
-                return Err(rejected.into());
+            let row = line(io, MAX_LINE)?.to_ascii_uppercase();
+            check_rejection(&row)?;
+            if row.trim_end() != "+" {
+                return Err("Respuesta inesperada durante la autenticación IMAP".into());
             }
             command(io, &token)?;
         }
     } else {
         if offers("LOGINDISABLED") {
-            return Err("El servidor IMAP requiere otro método de autenticación".into());
+            return Err(AuthenticationRejected(
+                "El servidor IMAP requiere otro método de autenticación",
+            )
+            .into());
         }
         let password = account.password.replace('\\', "\\\\").replace('"', "\\\"");
         command(
@@ -121,9 +142,10 @@ pub(super) fn authenticate(io: &mut BufReader<impl Read + Write>, account: &Acco
             // XOAUTH2 can return an encoded error challenge. Complete it
             // with an empty response, without echoing any server-supplied data.
             command(io, "")?;
-            return Err(rejected.into());
+            return Err(AuthenticationRejected(rejected).into());
         }
-        if done(&row, 1).map_err(|_| rejected)? {
+        check_rejection(&row)?;
+        if done(&row, 1)? {
             return Ok(());
         }
     }
@@ -136,20 +158,30 @@ pub(super) fn server_key(account: &Account) -> Result<&str> {
     Ok(if port == 993 { host } else { &account.imap })
 }
 
-fn cursor_key(account: &Account, validity: u32, mailbox: &Mailbox) -> Result<String> {
+pub(super) fn cursor_key(account: &Account, validity: u32, mailbox: &Mailbox) -> Result<String> {
     let server = server_key(account)?;
     let prefix = format!("uid/{server}/{}/{validity}", account.email);
     Ok(mailbox.cursor(prefix))
 }
 
+pub(super) fn writable(info: &[String], tag: usize) -> bool {
+    info.last()
+        .is_some_and(|s| s.starts_with(&format!("R{tag} OK [READ-WRITE]")))
+}
+
 pub(super) fn validity(rows: &[String]) -> Result<Option<u32>> {
     let mut found = None;
     for row in rows {
-        if let Some(value) = row.strip_prefix("* OK [UIDVALIDITY ") {
+        let Some((_, status)) = row.split_once(' ') else {
+            continue;
+        };
+        if status.starts_with("NO [UIDNOTSTICKY]") || status.starts_with("OK [UIDNOTSTICKY]") {
+            return Err("La carpeta IMAP no proporciona identificadores persistentes".into());
+        }
+        if let Some(value) = status.strip_prefix("OK [UIDVALIDITY ") {
             let num = value
                 .split_once(']')
-                .and_then(|(v, _)| v.parse::<u32>().ok())
-                .filter(|&n| n > 0)
+                .and_then(|(v, _)| positive(v))
                 .ok_or("UIDVALIDITY de IMAP incorrecto")?;
             if found.replace(num).is_some_and(|prior| prior != num) {
                 return Err("Valores UIDVALIDITY contradictorios".into());
@@ -159,11 +191,86 @@ pub(super) fn validity(rows: &[String]) -> Result<Option<u32>> {
     Ok(found)
 }
 
+pub(super) fn positive(word: &str) -> Option<u32> {
+    if !word.bytes().all(|c| c.is_ascii_digit()) || word.starts_with('0') {
+        return None;
+    }
+    word.parse().ok()
+}
+
 pub(super) fn check_validity(rows: &[String], expected: u32) -> Result<()> {
     if validity(rows)?.is_some_and(|v| v != expected) {
         return Err("Ha cambiado UIDVALIDITY durante la sesión. Vuelve a sincronizar".into());
     }
     Ok(())
+}
+
+// RFC 4315 permits ranges in either direction and requires positional
+// correspondence. Bound expansion by the original selection, even for an
+// untrusted response such as 1:4294967295.
+pub(super) fn expand(set: &str, limit: usize) -> Option<Vec<u32>> {
+    let mut ids = Vec::new();
+    for token in set.split(',') {
+        let (first, last) = token.split_once(':').unwrap_or((token, token));
+        let (first, last) = (positive(first)?, positive(last)?);
+        if first.abs_diff(last) as usize >= limit.checked_sub(ids.len())? {
+            return None;
+        }
+        ids.extend(first.min(last)..=first.max(last));
+    }
+    Some(ids)
+}
+
+// Accept a single, complete answer. In IMAP4rev2 an ESEARCH result must
+// be correlated to this command and identify UIDs, not sequence numbers.
+pub(super) fn search_results(rows: &[String], tag: usize, limit: usize) -> Result<Vec<u32>> {
+    let bad = "Resultados UID SEARCH incompletos o ambiguos";
+    let mut replies = rows.iter().filter(|s| {
+        matches!(
+            s.split_ascii_whitespace().nth(1),
+            Some("SEARCH" | "ESEARCH")
+        )
+    });
+    let reply = replies.next().ok_or(bad)?;
+    if replies.next().is_some() {
+        return Err(bad.into());
+    }
+    if reply == "* SEARCH" {
+        return Ok(Vec::new());
+    }
+    if let Some(words) = reply.strip_prefix("* SEARCH ") {
+        let mut uids = Vec::new();
+        for word in words.split_ascii_whitespace() {
+            if uids.len() == limit {
+                return Err(bad.into());
+            }
+            uids.push(positive(word).ok_or(bad)?);
+        }
+        return Ok(uids);
+    }
+    let prefix = format!("* ESEARCH (TAG \"R{tag}\") ");
+    let mut parts = reply
+        .strip_prefix(&prefix)
+        .ok_or(bad)?
+        .split_ascii_whitespace();
+    if parts.next() != Some("UID") {
+        return Err(bad.into());
+    }
+    let mut count = None;
+    let mut all = None;
+    while let Some(field) = parts.next() {
+        let value = parts.next().ok_or(bad)?;
+        match field {
+            "ALL" if all.is_none() => all = Some(expand(value, limit).ok_or(bad)?),
+            "COUNT" if count.is_none() => count = Some(value.parse::<usize>().map_err(|_| bad)?),
+            _ => return Err(bad.into()),
+        }
+    }
+    let result = all.unwrap_or_default();
+    if count.is_some_and(|n| n != result.len()) {
+        return Err(bad.into());
+    }
+    Ok(result)
 }
 
 fn search(
@@ -197,20 +304,9 @@ fn search(
     };
     let response = imap(io, 3, &query)?;
     check_validity(&response, expected)?;
-    let mut uids = Vec::new();
-    for row in response.iter().filter_map(|s| s.strip_prefix("* SEARCH ")) {
-        for value in row.split_ascii_whitespace() {
-            let uid = value
-                .parse::<u32>()
-                .ok()
-                .filter(|n| *n > 0)
-                .ok_or("UID de búsqueda IMAP incorrecto")?;
-            // A reversed UID n:* range can include the last message again.
-            if high == 0 || if older { uid < low } else { uid > high } {
-                uids.push(uid);
-            }
-        }
-    }
+    let mut uids = search_results(&response, 3, 1_000_000)?;
+    // A reversed UID n:* range can include the last message again.
+    uids.retain(|&uid| high == 0 || if older { uid < low } else { uid > high });
     uids.sort_unstable();
     uids.dedup();
     if high == 0 || older {
@@ -305,31 +401,118 @@ pub(super) fn sync(
     mailbox: Mailbox,
 ) -> Result<Report> {
     authenticate(io, account)?;
+    let report = download(io, account, db, older, &mailbox)?;
+    let _ = command(io, "END LOGOUT");
+    Ok(report)
+}
+
+pub(super) fn download(
+    io: &mut BufReader<impl Read + Write>,
+    account: &Account,
+    db: &Store,
+    older: bool,
+    mailbox: &Mailbox,
+) -> Result<Report> {
+    download_with(io, account, db, older, mailbox, None)
+}
+
+impl Account {
+    /// Download the unsynchronised history of one mailbox, using a single
+    /// read-only connection and the same per-message checkpoints as F5.
+    pub fn imap_history(
+        &self,
+        db: &Store,
+        key: &str,
+        mut progress: impl FnMut(usize, usize) -> bool,
+    ) -> Result<Report> {
+        let wire = db.wire_name(&self.imap, key)?;
+        let folder = if key == "inbox" {
+            Mailbox::INBOX
+        } else {
+            Mailbox::remote(wire.as_deref().ok_or("Selecciona una carpeta IMAP")?, key)?
+        };
+        let io = &mut self.connect_imap()?;
+        authenticate(io, self)?;
+        let report = download_with(io, self, db, false, &folder, Some(&mut progress))?;
+        let _ = command(io, "END LOGOUT");
+        Ok(report)
+    }
+}
+
+// Until the last UID is committed the cursor must describe one contiguous
+// interval. Extend its upper edge in ascending order, then its lower edge
+// in descending order. An empty profile starts with the most recent UID.
+fn history_order(mut ids: Vec<u32>, low: u32, high: u32) -> Vec<u32> {
+    ids.sort_unstable();
+    ids.dedup();
+    if high == 0 {
+        ids.reverse();
+    } else {
+        ids.retain(|&id| id < low || id > high);
+        let first = ids.partition_point(|&id| id < low);
+        ids[..first].reverse();
+        ids.rotate_left(first);
+    }
+    ids
+}
+
+fn download_with(
+    io: &mut BufReader<impl Read + Write>,
+    account: &Account,
+    db: &Store,
+    older: bool,
+    mailbox: &Mailbox,
+    mut progress: Option<&mut dyn FnMut(usize, usize) -> bool>,
+) -> Result<Report> {
     let info = imap(io, 2, &mailbox.select(false))?;
     let validity = validity(&info)?.ok_or("Falta UIDVALIDITY en IMAP")?;
-    let key = cursor_key(account, validity, &mailbox)?;
+    let key = cursor_key(account, validity, mailbox)?;
     let cursor = db.setting(&key)?;
     let (mut low, mut high) = cursor
         .split_once(':')
         .and_then(|(l, h)| Some((l.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
         .filter(|(l, h)| *l > 0 && l <= h)
         .unwrap_or((0, 0));
-    let uids = search(io, &info, low, high, older, validity)?;
+    let uids = if progress.is_some() {
+        let response = imap(io, 3, "UID SEARCH ALL")?;
+        check_validity(&response, validity)?;
+        history_order(search_results(&response, 3, 1_000_000)?, low, high)
+    } else {
+        search(io, &info, low, high, older, validity)?
+    };
+    let total = uids.len();
     flags::init(db)?;
     let mut report = Report::default();
     for (i, uid) in uids.into_iter().enumerate() {
-        match fetch(io, i + 4, uid, validity)? {
-            None => report.skipped += 1,
-            Some(message) => {
-                if receive(
-                    db,
-                    &mut report,
-                    &message.bytes,
-                    message.flags.read,
-                    message.flags.starred,
-                    mailbox.local,
-                )? {
-                    flags::record(db, account, &mailbox, &message.bytes, validity, uid)?;
+        if let Some(check) = progress.as_mut()
+            && !check(i, total)
+        {
+            break;
+        }
+        if flags::known(db, account, mailbox, validity, uid)? {
+            report.duplicates += 1;
+        } else {
+            match fetch(io, i + 4, uid, validity)? {
+                None => report.skipped += 1,
+                Some(message) => {
+                    if receive(
+                        db,
+                        &mut report,
+                        &message.bytes,
+                        message.flags.read,
+                        message.flags.starred,
+                        mailbox.local,
+                    )? {
+                        flags::record(
+                            db,
+                            account,
+                            mailbox,
+                            &message.bytes,
+                            validity,
+                            uid,
+                            message.flags,
+                        )?;
+                    }
                 }
             }
         }
@@ -337,7 +520,6 @@ pub(super) fn sync(
         high = high.max(uid);
         db.configure(&[(&key, &format!("{low}:{high}"))])?;
     }
-    let _ = command(io, "END LOGOUT");
     Ok(report)
 }
 
@@ -411,5 +593,43 @@ pub(super) fn append(
         }
         AppendReply::Refused => Err(refused.into()),
         AppendReply::Continue => Err(unknown.into()),
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    use crate::transport::tests::{Script, account};
+    #[test]
+    fn cursor_expands_in_both_directions_without_gaps() {
+        let ids = vec![5, 11, 8, 2, 7, 5, 16];
+        assert_eq!(history_order(ids.clone(), 0, 0), [16, 11, 8, 7, 5, 2]);
+        assert_eq!(history_order(ids, 7, 8), [11, 16, 5, 2]);
+    }
+    #[test]
+    fn partial_history_resumes_at_the_next_lower_uid() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let a = account();
+        let key = cursor_key(&a, 12, &Mailbox::INBOX).unwrap();
+        for (uid, cursor) in [(7, "7:7"), (3, "3:7")] {
+            let raw = format!("Subject: History {uid}\r\n\r\nText");
+            let mut socket = Script::new(&format!(
+                "* OK [UIDVALIDITY 12] ok\r\nR2 OK\r\n* SEARCH 3 7\r\nR3 OK\r\n* 1 FETCH (UID {uid} FLAGS () BODY[] {{{}}}\r\n{raw})\r\nR4 OK\r\n",
+                raw.len()
+            ));
+            let report = download_with(
+                &mut BufReader::new(&mut socket),
+                &a,
+                &store,
+                false,
+                &Mailbox::INBOX,
+                Some(&mut |i, _| i == 0),
+            )
+            .unwrap();
+            assert_eq!(report.added, 1);
+            assert_eq!(store.setting(&key).unwrap(), cursor);
+            assert!(!socket.log().contains("STORE"));
+        }
+        assert_eq!(store.unread().unwrap(), 2);
     }
 }

@@ -34,7 +34,7 @@ impl Profiles {
     pub fn active(&self) -> Result<i64> {
         Ok(self.catalog.setting("active_profile")?.parse().unwrap_or(0))
     }
-    pub fn select(&self, id: i64) -> Result<(PathBuf, Store)> {
+    pub fn open_mailbox(&self, id: i64) -> Result<(PathBuf, Store)> {
         let path = if id == 0 {
             self.root.clone()
         } else {
@@ -48,6 +48,10 @@ impl Profiles {
             file
         };
         let db = Store::open(&path)?;
+        Ok((path, db))
+    }
+    pub fn select(&self, id: i64) -> Result<(PathBuf, Store)> {
+        let (path, db) = self.open_mailbox(id)?;
         if id != self.active()? {
             self.catalog
                 .configure(&[("active_profile", &id.to_string())])?;

@@ -1,13 +1,14 @@
 # Rustbird para Ubuntu
 
-Rustbird 0.2.1 es un cliente de correo experimental con núcleo en Rust y una
+Rustbird 0.3.0 es un cliente de correo experimental con núcleo en Rust y una
 interfaz de escritorio Qt Widgets en C++. Al abrirlo se usa un perfil persistente.
 Puedes importar correo local, conectar varias cuentas y trabajar con adjuntos,
 contactos, calendarios, tareas y fuentes RSS o Atom.
 
 **La paridad con Betterbird y Thunderbird sigue pendiente.** Consulta la
 [matriz de funciones y límites](docs/PARIDAD.md) antes de migrar una cuenta.
-La validación de los protocolos se hizo con servidores locales de prueba.
+Se probaron cuentas simuladas con TLS local y conexiones públicas a Gmail,
+Outlook y Yahoo. Falta validar la autenticación y la entrega con cuentas reales.
 
 ![Rustbird con siete mensajes ficticios importados en un perfil temporal](docs/rustbird.png)
 
@@ -31,7 +32,7 @@ Elige una sola modalidad. Para instalar en todo el equipo con APT, desde la raí
 del repositorio y con el paquete ya compilado para Ubuntu amd64, ejecuta
 
 ~~~sh
-sudo apt install ./dist/rustbird_0.2.1_amd64.deb
+sudo apt install ./dist/rustbird_0.3.0_amd64.deb
 ~~~
 
 Si las bibliotecas ya están instaladas, puedes instalar solo para tu usuario
@@ -45,12 +46,55 @@ como opción para enlaces mailto sin cambiar el cliente predeterminado.
 
 ## Correo y cuentas
 
-* Introduce el correo completo y los servidores indicados por el proveedor.
-  Usa el nombre del servidor o nombre y puerto, por ejemplo **imap.ejemplo.es:993**.
-  Se usa la dirección como usuario en ambos servidores. La contraseña o el token
-  permanecen en la sesión hasta salir o cambiar de cuenta. **XOAUTH2** requiere
-  un token de acceso aportado manualmente, sin el prefijo Bearer. No hay inicio
-  de sesión web ni renovación automática.
+### Conectar una cuenta
+
+1. En **Configurar cuenta**, escribe el correo completo y pulsa **Detectar**.
+   Gmail, Outlook, Yahoo, GMX, AOL y Zoho tienen ajustes locales para los
+   dominios habituales. Para otros dominios puedes autorizar una consulta
+   HTTPS al directorio de Thunderbird. Solo se envía el dominio. Revisa
+   los servidores sugeridos antes de identificarte. También puedes escribir
+   los servidores y puertos a mano. Se usa tu dirección completa como usuario.
+2. Elige el método de acceso. Para iniciar sesión en el navegador sigue la
+   [guía de OAuth2](#autorizar-google-y-microsoft). Yahoo usa una contraseña
+   de aplicación. En Gmail también puedes usarla si tu cuenta
+   [permite generarla](https://support.google.com/accounts/answer/185833?hl=es).
+   El modo manual XOAUTH2 admite un token sin el prefijo Bearer durante la sesión.
+3. **Recordar en el llavero de Ubuntu** es opcional. Con esta opción Rustbird
+   recupera la contraseña o el token de renovación al abrir la cuenta. El secreto
+   del cliente Google, si lo hay, se guarda junto al token de renovación.
+   El llavero requiere un servicio compatible con Secret Service. Sin él puedes
+   identificarte para la sesión. Las credenciales temporales se descartan al
+   salir o cambiar de cuenta. **Menú → Olvidar credenciales** elimina la entrada
+   local y cierra la sesión. Para revocar el permiso web usa el panel del proveedor.
+4. Pulsa **F5** para recibir. Las operaciones que modifican el servidor se
+   explican en [Sincronización IMAP](#sincronización-imap).
+
+### Autorizar Google y Microsoft
+
+Esta compilación no incluye identificadores de cliente registrados. Crea un
+registro de escritorio para tu instalación o usa el que facilite el responsable
+de tu organización. Los identificadores públicos se guardan en la configuración
+de cada buzón. Rustbird usa el navegador predeterminado, PKCE y un puerto local
+temporal. La renovación automática requiere que el proveedor entregue un token
+de renovación.
+
+* [Google](https://developers.google.com/identity/protocols/oauth2/native-app).
+  Configura el consentimiento, crea un cliente de tipo escritorio e introduce
+  su ID y el secreto que figure en las credenciales. Si la aplicación está en
+  pruebas, incluye la dirección autorizada entre los usuarios de prueba.
+  El permiso de correo es `https://mail.google.com/`. Usa
+  `imap.gmail.com:993` y `smtp.gmail.com:465` o `smtp.gmail.com:587`.
+* [Microsoft Entra](https://learn.microsoft.com/en-us/exchange/client-developer/legacy-protocols/how-to-authenticate-an-imap-pop-smtp-application-by-using-oauth).
+  Registra un cliente público para escritorio con redirección
+  `http://localhost/` y tipos de cuentas compatibles con el acceso común.
+  Rustbird solicita `offline_access` y los permisos delegados de Exchange
+  Online `IMAP.AccessAsUser.All` y `SMTP.Send`. Usa
+  `outlook.office365.com:993` y `smtp-mail.outlook.com:587` para Outlook.com
+  o `smtp.office365.com:587` para Microsoft 365. Comprueba que el buzón permita
+  IMAP y SMTP autenticado.
+
+### Trabajar con varias cuentas
+
 * **Añadir cuenta** crea un buzón independiente. El botón con el nombre de la
   cuenta cambia de buzón. Cada uno tiene sus propios contactos, agenda, fuentes,
   firma, filtros y búsquedas. Al abrir se recupera la última cuenta activa.
@@ -62,12 +106,42 @@ como opción para enlaces mailto sin cambiar el cliente predeterminado.
   los más recientes. Usa **Recibir mensajes anteriores** para retroceder.
   **Carpetas del servidor IMAP** descubre buzones. Elige uno y pulsa **F5**
   para descargarlo. En otras carpetas F5 consulta la bandeja de entrada.
-* **Opciones de correo** permite revisar Recibidos cada 5, 10, 15, 30 o 60 minutos
-  mientras la cuenta esté abierta e identificada. Los avisos de escritorio son
-  opcionales. Un error pausa la revisión hasta el próximo intento manual.
-* Las carpetas, movimientos, papelera, etiquetas y reglas son locales. El menú
-  de un mensaje IMAP vinculado permite recuperar o enviar sus marcas de lectura
-  y destacado con confirmación. Solo está disponible en su carpeta original.
+* **Bandeja unificada** reúne los mensajes de Recibidos ya descargados de
+  todas las cuentas. Permite buscar por contenido, usar filtros, avanzar por
+  páginas y abrir el mensaje en su cuenta. **Recibir de todas** consulta la
+  sesión activa y las demás cuentas que tengan credenciales en el llavero.
+  Cada buzón conserva su propia base de datos.
+
+### Sincronización IMAP
+
+* En **Menú → Opciones de correo**, activa **Recibir al instante con IMAP IDLE**
+  para comprobar Recibidos de la cuenta activa mientras Rustbird está abierto.
+  Si el servidor carece de IDLE se usa el intervalo elegido o cinco minutos.
+  La comprobación periódica también funciona de forma independiente. Los
+  reintentos tras desconexión esperan entre 5 segundos y 5 minutos. Un rechazo
+  de credenciales detiene la recepción. Los avisos de escritorio son opcionales.
+* **Sincronizar lectura y destacados en ambos sentidos** se activa por cuenta.
+  Se aplica al recibir la carpeta y solo a mensajes con vínculo IMAP válido.
+  Si hay cambios incompatibles o cambia UIDVALIDITY, el informe indica los
+  conflictos. Para un mensaje concreto puedes elegir qué marcas enviar o
+  recuperar en el menú del lector. Si el servidor confirma la desaparición
+  de un mensaje, su copia pasa a **Recuperados de IMAP**.
+* **Menú → Acciones en el servidor IMAP** permite consultar todas las carpetas
+  en serie, sincronizar marcas bajo demanda, crear carpetas de primer nivel
+  y renombrarlas si no tienen subcarpetas. Cada consulta trae hasta 50 mensajes
+  por carpeta. La cancelación de un lote se aplica tras la carpeta en curso.
+* **Descargar historial de esta carpeta** recupera los mensajes pendientes
+  en una sola conexión de lectura. Puedes detener la descarga al terminar
+  un mensaje y reanudarla desde el mismo menú. La consulta de identificadores
+  admite hasta un millón de UID y dos millones de bytes por línea de respuesta.
+  Los mensajes mayores de 32 MiB se omiten.
+* Los botones de archivar y borrar de la barra del lector actúan localmente.
+  Usa el clic derecho en la lista para **Mover en el servidor IMAP** o
+  **Mover a la papelera IMAP**. Elige la carpeta de destino y confirma.
+  Rustbird recuerda la papelera para la siguiente confirmación. El servidor
+  debe admitir MOVE. Si no devuelve una correspondencia fiable de UID, se
+  conserva una copia local de recuperación. Rustbird no ejecuta EXPUNGE ni
+  borra carpetas del servidor. Las etiquetas y las reglas permanecen locales.
 
 | Operación | TLS implícito | Actualización obligatoria a TLS |
 | --- | --- | --- |
@@ -194,20 +268,33 @@ de prueba se usaron estos paquetes de Ubuntu.
 ~~~sh
 sudo apt install build-essential cmake pkg-config qtbase5-dev libqt5svg5 \
     libcamel-1.2-64t64 libsqlite3-0 ca-certificates openssl python3 time \
-    dpkg-dev desktop-file-utils
+    dpkg-dev desktop-file-utils libsecret-1-0 gnome-keyring dbus-daemon
 cargo build --release --locked
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 scripts/test-desktop.sh
+scripts/test-keyring.sh
 scripts/bench.sh
 scripts/package.sh
 ~~~
 
-El empaquetado usa dpkg-shlibdeps y genera **dist/rustbird_0.2.1_amd64.deb**.
+El empaquetado usa dpkg-shlibdeps y genera **dist/rustbird_0.3.0_amd64.deb**.
 Los artefactos de dist quedan fuera de Git. La prueba opcional
 **scripts/test-upgrade.sh** usa el paquete 0.1.0 de dist y el binario actual
 para comparar los datos de un perfil temporal antes y después de migrar.
+También admite **scripts/test-upgrade.sh dist/rustbird_0.2.1_amd64.deb**.
+La prueba del llavero crea su propia sesión D-Bus y ejecuta la interfaz
+contra un servidor TLS local, con una cuenta ficticia.
+
+Estas dos pruebas opcionales acceden a servidores públicos. La primera comprueba
+el saludo y TLS de Gmail, Outlook y Yahoo sin iniciar sesión. La segunda consulta
+el directorio de Thunderbird para el dominio gmail.com.
+
+~~~sh
+cargo test --locked --lib public_mail_tls -- --ignored --nocapture
+RUSTBIRD_TEST_ISPDB=1 scripts/test-desktop.sh
+~~~
 
 ### Rendimiento medido
 
@@ -217,11 +304,11 @@ el arranque del proceso.
 
 | Operación | Tiempo | Pico de memoria residente |
 | --- | ---: | ---: |
-| Importación e indexación | 0,38 s | 28,8 MiB |
-| Consulta por dos términos | 0,01 s | 24,8 MiB |
-| Apertura y captura PNG con Qt sin pantalla | 0,07 s | 55,3 MiB |
+| Importación e indexación | 0,38 s | 29,2 MiB |
+| Consulta por dos términos | 0,01 s | 25,4 MiB |
+| Apertura y captura PNG con Qt sin pantalla | 0,07 s | 55,5 MiB |
 
-Ejecutable de 3.306.624 bytes, sin las bibliotecas compartidas del sistema.
+Ejecutable de 3.567.904 bytes, sin las bibliotecas compartidas del sistema.
 La base ocupó 28.274.688 bytes. Estas mediciones no incluyen adjuntos grandes,
 latencia de red ni una comparación directa con Betterbird.
 

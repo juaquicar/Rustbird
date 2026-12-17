@@ -6,7 +6,7 @@ static Obj deliveryDialog(QWidget *parent, const Obj &o) {
     col->addWidget(label("Recibir mensajes", "title"));
     col->addWidget(label(str(o, "email"), "muted"));
     QComboBox interval;
-    interval.addItem("Solo al pulsar Recibir", 0);
+    interval.addItem("Sin comprobaciones periódicas", 0);
     for (int minutes : {5, 10, 15, 30, 60})
         interval.addItem(QString("Cada %1 minutos").arg(minutes), minutes);
     interval.setCurrentIndex(qMax(0, interval.findData(o["minutes"].toInt())));
@@ -18,13 +18,27 @@ static Obj deliveryDialog(QWidget *parent, const Obj &o) {
         hint->setMinimumHeight(52);
         col->addWidget(hint);
     };
-    explain("Se comprueba Recibidos con la ventana abierta y la cuenta activa. Al iniciar "
-            "Rustbird, pulsa Recibir para identificarte.");
+    explain("Se comprueba Recibidos con la cuenta activa y Rustbird abierto. Si no guardas las "
+            "credenciales, pulsa Recibir para identificarte.");
+    QCheckBox idle("Recibir al instante con IMAP IDLE"),
+        sync("Sincronizar lectura y destacados en ambos sentidos al recibir");
+    idle.setObjectName("idle");
+    sync.setObjectName("bidirectional");
+    for (auto box : {&idle, &sync}) {
+        box->setEnabled(o["imap"].toBool());
+        box->setChecked(box->isEnabled() && o[box->objectName()].toBool());
+        col->addWidget(box);
+    }
+    idle.setToolTip("Si el servidor no ofrece IDLE, se usa el intervalo elegido o cinco minutos.");
+    sync.setToolTip(
+        "Actualiza también el servidor. Las bajas remotas se conservan en Recuperados de IMAP.");
     QCheckBox alerts("Mostrar un aviso de escritorio al recibir correo nuevo");
+    alerts.setObjectName("alerts");
     alerts.setChecked(o["alerts"].toBool());
-    alerts.setEnabled(interval.currentIndex() > 0);
-    QObject::connect(&interval, qOverload<int>(&QComboBox::currentIndexChanged), &d,
-                     [&](int i) { alerts.setEnabled(i > 0); });
+    auto update = [&] { alerts.setEnabled(interval.currentIndex() > 0 || idle.isChecked()); };
+    update();
+    QObject::connect(&interval, qOverload<int>(&QComboBox::currentIndexChanged), &d, update);
+    QObject::connect(&idle, &QCheckBox::toggled, &d, update);
     col->addWidget(&alerts);
     col->addWidget(line());
     col->addWidget(label("Copia de mensajes enviados", "title"));
@@ -54,6 +68,8 @@ static Obj deliveryDialog(QWidget *parent, const Obj &o) {
         return {};
     return {{"minutes", interval.currentData().toInt()},
             {"sent", destination.currentData().toString()},
+            {"idle", idle.isChecked()},
+            {"bidirectional", sync.isChecked()},
             {"alerts", alerts.isChecked() && alerts.isEnabled()}};
 }
 

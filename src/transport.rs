@@ -15,12 +15,31 @@ use std::{
 
 mod flags;
 mod folders;
+pub mod idle;
 mod imap;
 mod pop3;
+pub mod reconcile;
 mod smtp;
 
 const TOKEN_REJECTED: &str =
     "Falló la autenticación XOAUTH2. Comprueba la cuenta y renueva el token de acceso";
+
+#[derive(Debug)]
+struct AuthenticationRejected(&'static str);
+
+impl std::fmt::Display for AuthenticationRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for AuthenticationRejected {}
+
+/// Suspend background checks after rejected credentials or an
+/// unavailable authentication mechanism. A dropped connection can retry.
+pub fn authentication_rejected(err: &(dyn std::error::Error + 'static)) -> bool {
+    err.is::<AuthenticationRejected>()
+}
 
 pub struct Account {
     pub email: String,
@@ -344,3 +363,12 @@ fn line(input: &mut impl BufRead, limit: u64) -> Result<String> {
 mod tests;
 #[cfg(test)]
 mod tls_tests;
+
+impl Account {
+    pub fn uses_imap(&self) -> bool {
+        Endpoint::incoming(&self.imap).is_ok_and(|ep| ep.protocol == Protocol::Imap)
+    }
+}
+
+#[cfg(test)]
+mod provider_tests;

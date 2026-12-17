@@ -31,24 +31,43 @@ impl Store {
                 {
                     continue;
                 }
+                // A rename keeps the local key so references in rules, sent
+                // preferences, hashes and downloads remain valid. Recreating
+                // the old name later must allocate an independent key.
+                if !db
+                    .query(
+                        "SELECT 1 FROM imap_folders WHERE server=? AND wire=?",
+                        &[Text(server), Text(wire)],
+                        |_| (),
+                    )?
+                    .is_empty()
+                {
+                    mapped += 1;
+                    continue;
+                }
                 let hash =
                     blake3::hash(&[server.as_bytes(), b"\0", wire.as_bytes()].concat()).to_hex();
-                let key = format!("local-imap-{hash}");
+                let mut key = format!("local-imap-{hash}");
+                let mut suffix = 1;
+                while !db
+                    .query(
+                        "SELECT 1 FROM local_folders WHERE key=?",
+                        &[Text(&key)],
+                        |_| (),
+                    )?
+                    .is_empty()
+                {
+                    suffix += 1;
+                    key = format!("local-imap-{hash}-{suffix}");
+                }
                 let title = format!("IMAP/{display}");
                 let mut name = title.clone();
                 let mut index = 1;
                 loop {
-                    db.exec(
+                    if db.exec(
                         "INSERT OR IGNORE INTO local_folders(key,name) VALUES(?,?)",
                         &[Text(&key), Text(&name)],
-                    )?;
-                    if !db
-                        .query(
-                            "SELECT 1 FROM local_folders WHERE key=?",
-                            &[Text(&key)],
-                            |_| (),
-                        )?
-                        .is_empty()
+                    )? == 1
                     {
                         break;
                     }
@@ -56,7 +75,7 @@ impl Store {
                     name = format!("{title} ({index})");
                 }
                 db.exec(
-                    "INSERT INTO imap_folders VALUES(?,?,?) ON CONFLICT(key) DO NOTHING",
+                    "INSERT INTO imap_folders VALUES(?,?,?)",
                     &[Text(&key), Text(server), Text(wire)],
                 )?;
                 mapped += 1;

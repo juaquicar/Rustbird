@@ -21,6 +21,8 @@ static Obj event() {
 #include "rules.inc"
 #include "saved.inc"
 #include "feeds.inc"
+#include "oauth.inc"
+#include "accounts.inc"
 static QPushButton *control(QWidget *w, QString name) {
     for (auto b : w->findChildren<QPushButton *>())
         if (b->accessibleName() == name)
@@ -143,7 +145,7 @@ int main() {
     QTimer::singleShot(0, [] {
         auto dlg = QApplication::activeModalWidget();
         assert(dlg);
-        dlg->findChild<QCheckBox *>()->click();
+        dlg->findChild<QComboBox *>("authMode")->setCurrentIndex(3);
         for (auto field : dlg->findChildren<QLineEdit *>())
             if (field->echoMode() == QLineEdit::Password)
                 field->setText("test");
@@ -151,6 +153,8 @@ int main() {
     });
     auto settings = call("settings", {{"email", "uno@example.org"}});
     assert(settings["password"] == "test" && settings["oauth"].toBool());
+    testOAuth();
+    testAccounts(w);
     testContacts();
     testAgenda();
     testRich();
@@ -186,7 +190,7 @@ int main() {
         assert(boxes.size() == 2);
         for (auto combo : boxes)
             combo->setCurrentIndex(1);
-        auto alerts = dlg->findChild<QCheckBox *>();
+        auto alerts = dlg->findChild<QCheckBox *>("alerts");
         assert(alerts->isEnabled());
         alerts->click();
         button(dlg, "Guardar opciones")->click();

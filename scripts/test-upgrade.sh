@@ -21,18 +21,26 @@ tmp=Path(sys.argv[1])
 before = sqlite3.connect(tmp/'before')
 after = sqlite3.connect(tmp/'data/rustbird/mail.sqlite3')
 backups = list((tmp/'data/rustbird').glob('mail.pre-v3-*.sqlite3'))
-assert len(backups)==1 and backups[0].stat().st_mode & 0o777==0o600
-backup=sqlite3.connect(backups[0])
-assert backup.execute('PRAGMA integrity_check').fetchall()==[('ok',)]
-assert backup.execute('PRAGMA user_version').fetchone()==(2,)
-assert before.execute('PRAGMA user_version').fetchone()==(2,)
+source_version=before.execute('PRAGMA user_version').fetchone()[0]
+assert source_version in (2,3)
+if source_version==2:
+    assert len(backups)==1 and backups[0].stat().st_mode & 0o777==0o600
+    backup=sqlite3.connect(backups[0])
+    assert backup.execute('PRAGMA integrity_check').fetchall()==[('ok',)]
+    assert backup.execute('PRAGMA user_version').fetchone()==(2,)
+else:
+    assert not backups
+    backup=None
 assert after.execute('PRAGMA user_version').fetchone()==(3,)
 assert after.execute('PRAGMA integrity_check').fetchall()==[('ok',)]
 assert not after.execute('PRAGMA foreign_key_check').fetchall()
 for table in ['mail','source','attachments','settings','search']:
     cols=','.join(row[1] for row in before.execute('PRAGMA table_info('+table+')'))
     q='SELECT '+cols+' FROM '+table+' ORDER BY rowid'
-    assert before.execute(q).fetchall()==after.execute(q).fetchall()==backup.execute(q).fetchall(), table
+    original=before.execute(q).fetchall()
+    assert original==after.execute(q).fetchall(), table
+    if backup is not None:
+        assert original==backup.execute(q).fetchall(), table
 assert after.execute("SELECT COUNT(*) FROM links").fetchone()==(7,)
 assert after.execute("SELECT COUNT(*) FROM links WHERE message='ruta@example.org'").fetchone()==(1,)
 assert (tmp/'after.png').read_bytes().startswith(b'\x89PNG')

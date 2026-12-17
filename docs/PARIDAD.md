@@ -1,4 +1,4 @@
-# Estado de compatibilidad de Rustbird 0.2.1
+# Estado de compatibilidad de Rustbird 0.3.0
 
 El objetivo es cubrir los flujos de trabajo de Thunderbird y Betterbird en
 Ubuntu. Las referencias son la [tabla de funciones de Betterbird](https://www.betterbird.eu/#featuretable),
@@ -10,19 +10,20 @@ sido revisado.
 
 | Área | Funciones disponibles | Trabajo pendiente |
 | --- | --- | --- |
-| Perfiles | Buzones separados, cambio de cuenta, color y carpeta de inicio por cuenta, reapertura de la activa, copia previa del perfil 0.1.0 | Identidades múltiples, cambio de dirección, buzones unificados y asistente automático |
+| Perfiles | Configuración por dominio o consulta opcional al directorio de Thunderbird, bandeja unificada, recepción por lotes, buzones separados, color e inicio por cuenta, copia previa del perfil 0.1.0 | Identidades múltiples, cambio de dirección, otras carpetas unificadas y recepción simultánea de todas las cuentas |
 | Migración | Copias de Mail e ImapMail, mbox, .sbd, EML, Maildir, marcas de lectura y destacado | Preferencias, identidades, etiquetas, filtros y otros datos del perfil |
 | Presentación | Tarjetas verticales y filas clásicas, tres paneles, zoom, escala de pantalla, atajos, orden por carpeta, totales, selección múltiple y contraer o desplegar el árbol | Pestañas, temas, disposición ancha, diseño personalizable, orden secundario |
 | Conversaciones | Vista entre carpetas por Message-ID, In-Reply-To y último References | Hilos editables, invertidos y plegables en la lista, indicadores de profundidad |
-| Búsqueda | FTS5, prefijos, frases, campos, exclusiones, alternativas, etiquetas y consultas guardadas | Expresiones regulares, grupos anidados, consultas entre cuentas, índice de adjuntos |
+| Búsqueda | FTS5, prefijos, frases, campos, exclusiones, alternativas, etiquetas y consultas guardadas | Expresiones regulares, grupos anidados, consultas entre cuentas fuera de Recibidos, índice de adjuntos |
 | Reglas | Entrada local por orden de prioridad con coincidencia literal, mover, leer y destacar | Condiciones compuestas, ejecución sobre históricos y salientes, antispam adaptativo |
-| IMAP | TLS o STARTTLS, LIST, selección de carpeta, descarga incremental, UIDVALIDITY, lectura y envío explícito de marcas, copia opcional en Enviados | IDLE, convergencia automática de marcas, altas y bajas de carpetas, movimientos y eliminaciones remotas, conflictos |
+| IMAP | TLS o STARTTLS, LIST, UIDVALIDITY, descarga por lotes e historial reanudable por carpeta, marcas en ambos sentidos, MOVE, papelera remota con confirmación, alta y cambio de nombre de carpetas simples, recuperación ante bajas remotas y copia opcional en Enviados | Borrado de carpetas, jerarquías completas, cambios de nombre desde otros clientes, sincronización de etiquetas, resolución asistida de conflictos y operaciones sin conexión |
+| Recepción | IDLE en Recibidos de la cuenta activa, reconexión con espera progresiva, respaldo periódico y notificaciones | Escucha simultánea por cuenta, recuperación automática de históricos tras cambiar UIDVALIDITY y optimizaciones CONDSTORE y QRESYNC |
 | POP3 | TLS o STLS, descarga por UIDL y conservación del original | Políticas de borrado y retención, servidores sin UIDL |
-| Autenticación | Contraseña o token XOAUTH2 aportado manualmente durante la sesión | Autorización en navegador, renovación de tokens, almacén de credenciales del sistema y pruebas en proveedores externos |
+| Autenticación | Contraseña, XOAUTH2 manual, Google y Microsoft en navegador con PKCE y renovación, llavero opcional de Ubuntu | Registro y distribución de clientes OAuth2, OAuth de Yahoo, validación autenticada con proveedores externos |
 | Redacción | Texto, formato básico, listas, firma, adjuntos, Para, Cc, Cco, contactos, borrador, responder a todos y reenviar | Plantillas, diccionarios, autoguardado periódico, edición avanzada de cabeceras e imágenes |
 | Envío | SMTP con TLS o STARTTLS, confirmación, Salida manual, recuperación de intentos interrumpidos y copia local | Envío programado, procesamiento por lotes y gestión de acuses |
 | Lectura | MIME, fuente del mensaje, texto, HTML pasivo bajo petición, impresión de texto, guardar adjuntos o EML | Formato HTML avanzado, imágenes incrustadas, codificación manual y previsualización de adjuntos |
-| Privacidad | TLS verificado, credenciales de sesión, bloqueo de recursos en el visor | Cifrado en reposo, OpenPGP, S/MIME, gestión de certificados y claves |
+| Privacidad | TLS verificado, credenciales en sesión o llavero, bloqueo de recursos en el visor | Cifrado en reposo, OpenPGP, S/MIME, gestión de certificados y claves |
 | Contactos | Libreta local, vCard, alta desde el lector y autocompletado | CardDAV, LDAP, listas de distribución y más propiedades de contacto |
 | Agenda | Calendario mensual, eventos y tareas locales, importación y exportación ICS de entradas individuales | CalDAV, recurrencias, avisos, disponibilidad e invitaciones |
 | Fuentes | Suscripciones RSS y Atom por HTTPS, descarga manual y búsqueda local | Actualización periódica, importación y exportación OPML y detección de fuentes |
@@ -51,18 +52,25 @@ una copia local del listado como único argumento.
 
 ## Verificación realizada
 
-* **Rust** cuenta con 86 pruebas en esta revisión. Cubren MIME, Cco, vCard,
+* **Rust** cuenta con 117 pruebas ordinarias en esta revisión y cuatro
+  comprobaciones que se ejecutan por separado. Cubren MIME, Cco, vCard,
   agenda, importación de perfiles, deduplicación, búsqueda, reglas, etiquetas,
   conversaciones, cuentas, Salida y protocolos. Se prueban ciclos entre
   mensajes, cambios de UIDVALIDITY, errores de certificado y cortes de red.
 * **Red local** usa servidores de laboratorio, sockets TCP y certificados
   efímeros para probar los tres protocolos de correo. La batería también
-  incluye respuestas de protocolo controladas. No se usaron cuentas reales.
+  incluye respuestas de protocolo controladas. La prueba de escritorio
+  arranca el binario en una sesión D-Bus aislada, recupera una contraseña
+  ficticia del llavero, recibe por IDLE y combina una marca local y otra remota.
+* **Servicios públicos** verifica el saludo y TLS de IMAP y SMTP de Gmail,
+  Outlook y Yahoo y una consulta al directorio de Thunderbird. Las pruebas
+  de OAuth2 usan un navegador simulado y un servidor local. Queda pendiente
+  el acceso con cuentas reales y la comprobación de entrega.
 * **Escritorio** ejecuta los controles y diálogos Qt sin pantalla. Incluye
   selección, carpetas, zoom, diseño, edición HTML, bloqueo de recursos,
-  opciones de correo, cancelación de cambios, búsquedas, contactos, agenda,
-  tareas y fuentes. La prueba no imprime en una impresora física.
-* **Actualización** importa siete mensajes con el paquete anterior y compara
+  bandeja unificada, detección de servidores, opciones de correo, cancelación
+  de cambios, búsquedas, contactos, agenda, tareas y fuentes. La prueba no imprime en una impresora física.
+* **Actualización** importa siete mensajes con los paquetes 0.1.0 y 0.2.1 y compara
   las tablas, las marcas, los adjuntos, la copia privada y el índice tras
   abrir la base con el ejecutable nuevo. Repetir la importación no añade copias.
 * **Carga** mide tiempo y memoria con 10.000 mensajes sintéticos. Los números

@@ -54,8 +54,22 @@ pub(super) fn starttls(io: &mut BufReader<impl Read + Write>) -> Result<()> {
 fn authenticate(io: &mut BufReader<impl Read + Write>, account: &Account) -> Result<()> {
     if !account.oauth {
         let rejected = "POP3 rechazó la autenticación. Revisa la cuenta y la contraseña de sesión";
-        pop(io, &format!("USER {}", account.email)).map_err(|_| rejected)?;
-        pop(io, &format!("PASS {}", account.password)).map_err(|_| rejected)?;
+        for request in [
+            format!("USER {}", account.email),
+            format!("PASS {}", account.password),
+        ] {
+            command(io, &request)?;
+            let reply = line(io, 4096)?;
+            if reply.starts_with("-ERR [SYS/TEMP]") {
+                return Err("El servidor POP3 no está disponible temporalmente".into());
+            }
+            if reply.starts_with("-ERR") {
+                return Err(super::AuthenticationRejected(rejected).into());
+            }
+            if !success(&reply) {
+                return Err("Respuesta inesperada del servidor POP3".into());
+            }
+        }
         return Ok(());
     }
     if !capabilities(io)?
@@ -64,11 +78,11 @@ fn authenticate(io: &mut BufReader<impl Read + Write>, account: &Account) -> Res
         .flat_map(str::split_ascii_whitespace)
         .any(|s| s == "XOAUTH2")
     {
-        return Err("El servidor POP3 no ofrece XOAUTH2".into());
+        return Err(super::AuthenticationRejected("El servidor POP3 no ofrece XOAUTH2").into());
     }
     command(io, "AUTH XOAUTH2")?;
     if line(io, 4096)?.trim_end() != "+" {
-        return Err(TOKEN_REJECTED.into());
+        return Err(super::AuthenticationRejected(TOKEN_REJECTED).into());
     }
     command(io, &account.sasl_response())?;
     let result = line(io, 4096)?;
@@ -78,7 +92,7 @@ fn authenticate(io: &mut BufReader<impl Read + Write>, account: &Account) -> Res
     if result.starts_with('+') {
         command(io, "")?;
     }
-    Err(TOKEN_REJECTED.into())
+    Err(super::AuthenticationRejected(TOKEN_REJECTED).into())
 }
 
 fn listing(io: &mut BufReader<impl Read + Write>) -> Result<Vec<(u32, String)>> {

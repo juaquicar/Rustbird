@@ -229,7 +229,7 @@ impl Store {
             )?
             .pop())
     }
-    fn message_hash(raw: &[u8], folder: &str) -> blake3::Hash {
+    pub(crate) fn message_hash(raw: &[u8], folder: &str) -> blake3::Hash {
         // Preserve the same message in independent imported or IMAP folders.
         // Keep the original INBOX hash across upgrades and local moves.
         if folder.starts_with("local-") {
@@ -418,6 +418,11 @@ impl Store {
             "outbox" => sql.push_str("folder IN ('sending','outbox')"),
             "all" => sql.push_str("folder!='trash'"),
             "starred" => sql.push_str("star=1 AND folder!='trash'"),
+            _ if folder.starts_with("single-") => {
+                let id: i64 = folder["single-".len()..].parse()?;
+                sql.push_str("id=? AND folder='inbox'");
+                params.push(Int(id));
+            }
             _ if folder.starts_with("thread-") => {
                 let id: i64 = folder["thread-".len()..].parse()?;
                 sql.push_str(crate::conversations::THREAD);

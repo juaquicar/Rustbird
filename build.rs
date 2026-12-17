@@ -8,6 +8,10 @@ fn main() {
     println!("cargo:rerun-if-changed=ui/preferences.inc");
     println!("cargo:rerun-if-changed=ui/saved.inc");
     println!("cargo:rerun-if-changed=ui/feeds.inc");
+    println!("cargo:rerun-if-changed=ui/oauth.inc");
+    println!("cargo:rerun-if-changed=ui/accounts.inc");
+    println!("cargo:rerun-if-changed=ui/mailbox.inc");
+    println!("cargo:rerun-if-changed=ui/providers.inc");
     let flags = Command::new("pkg-config")
         .args(["--cflags", "Qt5PrintSupport", "Qt5Network", "Qt5DBus"])
         .output()

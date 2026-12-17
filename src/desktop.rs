@@ -1,3 +1,10 @@
+#[path = "batch.rs"]
+mod batch;
+#[path = "receiving.rs"]
+mod receiving;
+#[path = "session.rs"]
+mod session;
+use receiving::Background;
 use rustbird::{
     Result, agenda, contacts,
     mail::{self, Attachment, Mail},
@@ -7,6 +14,7 @@ use rustbird::{
     transport::Account,
 };
 use serde_json::{Value, json};
+use session::Session;
 use std::{
     ffi::{CStr, CString, c_char},
     fs::{File, OpenOptions},
@@ -104,24 +112,25 @@ struct App {
     profiles: Option<Profiles>,
     profile_id: i64,
     global: bool,
-    session: Option<Account>,
+    session: Option<Session>,
+    background: Background,
+    interactive: bool,
     folder: String,
     query: String,
     page: i64,
     selected: Option<Item>,
-    job: Option<JoinHandle<Result<String>>>,
+    job: Option<JoinHandle<Result<(String, bool)>>>,
     automatic: bool,
 }
 impl App {
     fn account(&self) -> Result<Account> {
         let mut a = Account::load(&self.db)?;
         if let Some(session) = &self.session
-            && session.email == a.email
-            && session.imap == a.imap
-            && session.smtp == a.smtp
-            && session.oauth == a.oauth
+            && session.valid_for(&a)
+            && !session.expired()
+            && session.matches(&self.db)?
         {
-            a.password.clone_from(&session.password);
+            a.password.clone_from(&session.account.password);
         }
         Ok(a)
     }
@@ -206,7 +215,9 @@ impl App {
                     .find(|(k, _)| k == folder)
                     .and_then(|(_, name)| name.rsplit('/').next())
             })
-            .unwrap_or(if folder.starts_with("thread-") {
+            .unwrap_or(if folder.starts_with("single-") {
+                "Bandeja unificada"
+            } else if folder.starts_with("thread-") {
                 "Conversación"
             } else {
                 "Carpeta"
@@ -217,7 +228,10 @@ impl App {
                    "read":i.read,"star":i.starred,"file":i.attached,"tags":i.tags})
         }).collect();
         let count = self.db.unread()?;
-        let stats = if self.query.is_empty() && !folder.starts_with("thread-") {
+        let stats = if self.query.is_empty()
+            && !folder.starts_with("thread-")
+            && !folder.starts_with("single-")
+        {
             let (total, unread) = self.db.folder_stats(folder)?;
             format!("{total} mensajes  ·  {unread} sin leer")
         } else {
@@ -292,23 +306,7 @@ impl App {
         }
         Ok(())
     }
-    fn schedule(&self) -> Result<()> {
-        let a = self.account()?;
-        let minutes = if a.password.is_empty() || a.imap.is_empty() || self.demo {
-            0
-        } else {
-            self.db
-                .setting("interval")?
-                .parse::<u32>()
-                .unwrap_or_default()
-        };
-        ui(
-            "schedule",
-            json!({"profile":self.profile_id,"minutes":minutes}),
-        );
-        Ok(())
-    }
-    fn delivery(&self) -> Result<()> {
+    fn delivery(&mut self) -> Result<()> {
         let a = self.account()?;
         if a.imap.is_empty() || self.demo {
             return Err("Configura antes un servidor de correo entrante".into());
@@ -317,7 +315,7 @@ impl App {
         let result = ui(
             "delivery",
             json!({"email":a.email,"folders":folders,"minutes":self.db.setting("interval")?.parse::<i64>().unwrap_or(0),
-            "alerts":self.db.setting("alerts")?=="1","sent":self.db.setting("sent_folder")?}),
+            "imap":a.uses_imap(),"idle":self.db.setting("idle")?=="1","bidirectional":self.db.setting("bidirectional")?=="1","alerts":self.db.setting("alerts")?=="1","sent":self.db.setting("sent_folder")?}),
         );
         if let Some(minutes) = result["minutes"].as_i64() {
             let sent = text(&result, "sent");
@@ -330,7 +328,24 @@ impl App {
                 ("interval", &minutes.to_string()),
                 ("alerts", if result["alerts"] == true { "1" } else { "0" }),
                 ("sent_folder", sent),
+                (
+                    "idle",
+                    if a.uses_imap() && result["idle"] == true {
+                        "1"
+                    } else {
+                        "0"
+                    },
+                ),
+                (
+                    "bidirectional",
+                    if a.uses_imap() && result["bidirectional"] == true {
+                        "1"
+                    } else {
+                        "0"
+                    },
+                ),
             ])?;
+            self.background = Background::default();
             self.schedule()?;
             status("Opciones de correo guardadas");
         }
@@ -339,13 +354,17 @@ impl App {
     fn switch(&mut self, id: i64) -> Result<()> {
         let profiles = self.profiles.as_ref().ok_or("Perfil temporal")?;
         let (path, db) = profiles.select(id)?;
-        if id != self.profile_id {
+        let changed = id != self.profile_id;
+        if changed {
+            self.background = Background::default();
             self.session = None;
         }
         self.db = db;
         self.path = path;
         self.profile_id = id;
-        self.schedule()?;
+        if changed {
+            self.restore_session()?;
+        }
         self.folder = self.db.startup_folder(&FOLDERS)?;
         self.global = false;
         self.page = 0;
@@ -360,51 +379,83 @@ impl App {
             .as_ref()
             .ok_or("Abre Rustbird sin --demo para configurar tu cuenta")?;
         let adding = add && !(self.profile_id == 0 && self.db.setting("email")?.is_empty());
-        let mut fields = if adding {
-            json!({})
+        let previous = if adding {
+            None
         } else {
-            let a = self.account()?;
-            json!({"email":a.email,"locked":!a.email.is_empty(),"imap":a.imap,"smtp":a.smtp,"oauth":a.oauth})
+            Some(Session::configuration(&self.db)?)
         };
+        let mut fields = previous.as_ref().map(Session::fields).unwrap_or(json!({}));
         fields["new"] = json!(text(&fields, "email").is_empty());
         loop {
             let v = ui("settings", fields.clone());
             if v["email"].is_null() {
                 return Ok(false);
             }
-            let a = Account {
-                email: text(&v, "email").into(),
-                imap: text(&v, "imap").into(),
-                smtp: text(&v, "smtp").into(),
-                password: text(&v, "password").into(),
-                oauth: v["oauth"] == true,
+            for key in [
+                "email",
+                "imap",
+                "smtp",
+                "oauth",
+                "provider",
+                "client_id",
+                "remember",
+            ] {
+                fields[key] = v[key].clone();
+            }
+            let save = || -> Result<Option<(i64, Session)>> {
+                let mut s = Session::from_form(&v)?;
+                if !s.authorize(true)? {
+                    return Ok(None);
+                }
+                let id = if adding {
+                    profiles.add(&s.account)?
+                } else {
+                    profiles.save(self.profile_id, &self.db, &s.account)?;
+                    self.profile_id
+                };
+                Ok(Some((id, s)))
             };
-            let saved = if adding {
-                profiles.add(&a)
-            } else {
-                profiles
-                    .save(self.profile_id, &self.db, &a)
-                    .map(|_| self.profile_id)
-            };
-            match saved {
-                Ok(id) => {
+            match save() {
+                Ok(Some((id, mut s))) => {
+                    self.background = Background::default();
                     if adding {
                         self.switch(id)?;
                     }
-                    self.session = Some(a);
+                    let stored = s.persist(&self.db, v["remember"] == true, previous.as_ref());
+                    self.session = Some(s);
                     self.schedule()?;
                     self.refresh(self.selected.as_ref().map(|i| i.id))?;
+                    if let Err(e) = stored {
+                        error(&format!("Cuenta guardada. Comprueba el llavero · {e}"));
+                    }
                     status("Cuenta guardada. Pulsa F5 para recibir correo.");
                     return Ok(true);
                 }
-                Err(e) => {
-                    error(&e.to_string());
-                    for key in ["email", "imap", "smtp", "oauth"] {
-                        fields[key] = v[key].clone();
-                    }
-                }
+                Ok(None) => return Ok(false),
+                Err(e) => error(&e.to_string()),
             }
         }
+    }
+    fn identify(&mut self) -> Result<()> {
+        let mut session = Session::configuration(&self.db)?;
+        if session.provider.is_empty() {
+            let result = ui("auth", session.fields());
+            if text(&result, "password").is_empty() {
+                return Ok(());
+            }
+            session.account.password = text(&result, "password").to_owned();
+            session.account.validate()?;
+        } else {
+            // The account dialog also lets a desktop client re-enter its secret.
+            self.settings(false)?;
+            return Ok(());
+        }
+        if let Err(e) = session.update_vault() {
+            error(&e.to_string());
+        }
+        self.background = Background::default();
+        self.session = Some(session);
+        self.schedule()
     }
     fn compose(&mut self, cmd: &str, initial: Mail) -> Result<()> {
         let mut a = self.account()?;
@@ -493,6 +544,10 @@ impl App {
                 "" => None,
                 s => Some(s.to_owned()),
             };
+            if v["send"] == true {
+                self.renew()?;
+            }
+            a = self.account()?;
             let result = (|| -> Result<mail::Outgoing> {
                 let mut attachments = Vec::new();
                 let mut left: usize = 24 * 1024 * 1024;
@@ -534,22 +589,10 @@ impl App {
             match result {
                 Err(e) => error(&e.to_string()),
                 Ok(_) if ready && v["send"] == true && a.password.is_empty() => {
-                    let result = ui(
-                        "auth",
-                        json!({"email":a.email,"imap":a.imap,"smtp":a.smtp,"oauth":a.oauth}),
-                    );
-                    if text(&result, "password").is_empty() {
-                        continue;
-                    }
-                    a.password = text(&result, "password").to_owned();
-                    if let Err(e) = a.validate() {
-                        a.password.clear();
+                    if let Err(e) = self.identify() {
                         error(&e.to_string());
-                        continue;
                     }
-                    self.session = Some(a);
                     a = self.account()?;
-                    self.schedule()?;
                     // Return to composition for a final check after authentication.
                 }
                 Ok(data) => match self.db.save(
@@ -584,9 +627,9 @@ impl App {
                     })?;
                 if let Some(wire) = wire {
                     a.append_sent(&wire, &raw)?;
-                    return Ok("Mensaje aceptado por SMTP y copiado en IMAP".into());
+                    return Ok(("Mensaje aceptado por SMTP y copiado en IMAP".into(), false));
                 }
-                Ok("Correo aceptado por el servidor SMTP".into())
+                Ok(("Correo aceptado por el servidor SMTP".into(), false))
             }));
         } else if queued {
             status("Guardado en Salida. Ábrelo para confirmar el envío cuando quieras.");
@@ -595,14 +638,76 @@ impl App {
         }
         self.refresh(self.selected.as_ref().map(|i| i.id))
     }
+    fn unified(&mut self) -> Result<()> {
+        let mut query = String::new();
+        let mut page = 0usize;
+        loop {
+            let inbox = self
+                .profiles
+                .as_ref()
+                .ok_or("Abre tu perfil habitual para ver las cuentas")?
+                .unified(&query, page)?;
+            if page > 0 && inbox.rows.is_empty() {
+                page = page.saturating_sub(1);
+                continue;
+            }
+            let rows = inbox
+                .rows
+                .iter()
+                .map(|r| {
+                    json!({
+                        "account":if r.address.is_empty(){"Correo local"}else{&r.address},
+                        "sender":display(&r.item.sender),"subject":subject(&r.item.subject),
+                        "date":when(r.item.date,true),"read":r.item.read,"star":r.item.starred,
+                        "preview":r.item.preview
+                    })
+                })
+                .collect::<Vec<_>>();
+            let answer = ui(
+                "unified",
+                json!({"rows":rows,"query":query,"page":page,"next":inbox.more,"unavailable":inbox.unavailable}),
+            );
+            match text(&answer, "cmd") {
+                "receive" => {
+                    self.check_profiles()?;
+                    page = 0;
+                }
+                "search" => {
+                    query = text(&answer, "query").trim().to_owned();
+                    page = 0;
+                }
+                "prev" => page = page.saturating_sub(1),
+                "next" if inbox.more => page += 1,
+                "open" => {
+                    let index = answer["index"].as_u64().ok_or("Selecciona un mensaje")? as usize;
+                    let row = inbox.rows.get(index).ok_or("Mensaje no disponible")?;
+                    let id = row.item.id;
+                    let profile = row.profile;
+                    if profile != self.profile_id {
+                        self.switch(profile)?;
+                    }
+                    self.query.clear();
+                    self.global = false;
+                    self.page = 0;
+                    self.folder = format!("single-{id}");
+                    ui("clear-filter", json!({}));
+                    self.db.action(id, "read")?;
+                    self.refresh(Some(id))?;
+                    return Ok(());
+                }
+                _ => return Ok(()),
+            }
+        }
+    }
     fn event(&mut self, v: Value) -> Result<bool> {
         let cmd = text(&v, "cmd");
-        if cmd == "poll"
-            || (cmd == "auto-sync"
-                && (self.job.is_some()
-                    || self.demo
-                    || v["profile"].as_i64() != Some(self.profile_id)))
-        {
+        if cmd == "poll" {
+            return Ok(true);
+        }
+        if matches!(cmd, "auto-sync" | "tick") {
+            if v["profile"].as_i64() == Some(self.profile_id) {
+                self.background_event(cmd == "auto-sync")?;
+            }
             return Ok(true);
         }
         if self.job.is_some()
@@ -647,7 +752,7 @@ impl App {
                 } else {
                     self.folder.as_str()
                 };
-                if folder.starts_with("thread-") {
+                if folder.starts_with("thread-") || folder.starts_with("single-") {
                     return Err("Selecciona una carpeta fuera de la conversación".into());
                 }
                 self.db.configure(&[("startup_folder", folder)])?;
@@ -730,22 +835,14 @@ impl App {
                 self.delivery()?;
                 return Ok(true);
             }
-            "auto-sync" => {
-                let account = self.account()?;
-                if account.password.is_empty() || self.db.setting("interval")? == "0" {
-                    self.schedule()?;
-                    return Ok(true);
-                }
-                let path = self.path.clone();
-                self.automatic = true;
-                self.job = Some(thread::spawn(move || {
-                    let report = account.sync(&Store::open(&path)?, false)?;
-                    Ok(if report.added == 0 {
-                        String::new()
-                    } else {
-                        report.to_string()
-                    })
-                }));
+            "forget" => {
+                let old = Session::configuration(&self.db)?;
+                old.clear()?;
+                self.db.configure(&[("secret_slot", "")])?;
+                self.session = None;
+                self.background = Background::default();
+                self.schedule()?;
+                status("Sesión cerrada y credenciales locales olvidadas");
                 return Ok(true);
             }
             "signature" => {
@@ -839,6 +936,14 @@ impl App {
                 }
                 return Ok(true);
             }
+            "check-profiles" => {
+                self.check_profiles()?;
+                return Ok(true);
+            }
+            "unified" => {
+                self.unified()?;
+                return Ok(true);
+            }
             "switch" => {
                 self.switch(v["profile"].as_i64().ok_or("Cuenta inválida")?)?;
                 return Ok(true);
@@ -900,19 +1005,105 @@ impl App {
                 self.compose(cmd, Mail::default())?;
                 return Ok(true);
             }
-            "sync" | "older" | "remote" | "push-flags" | "pull-flags" => {
+            "history" | "check-folders" | "sync" | "older" | "remote" | "push-flags"
+            | "pull-flags" | "remote-move" | "remote-trash" | "remote-create" | "remote-rename"
+            | "reconcile" => {
                 if self.demo {
                     return Err("La demostración funciona sin conexión".into());
                 }
+                self.renew()?;
                 if self.account()?.password.is_empty() && !self.settings(false)? {
                     return Ok(true);
                 }
                 if self.account()?.password.is_empty() {
                     return Ok(true);
                 }
+                if cmd == "history" {
+                    self.history()?;
+                    return Ok(true);
+                }
+                if cmd == "check-folders" {
+                    self.check_folders()?;
+                    return Ok(true);
+                }
                 let a = self.account()?;
                 self.schedule()?;
                 let path = self.path.clone();
+                if matches!(
+                    cmd,
+                    "remote-move"
+                        | "remote-trash"
+                        | "remote-create"
+                        | "remote-rename"
+                        | "reconcile"
+                ) {
+                    if !a.uses_imap() {
+                        return Err("Esta operación requiere IMAP".into());
+                    }
+                    let ids: Vec<i64> = v["ids"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_i64)
+                        .collect();
+                    if matches!(cmd, "remote-move" | "remote-trash")
+                        && (ids.is_empty() || ids.iter().any(|id| !a.has_imap_link(&self.db, *id)))
+                    {
+                        return Err("Selecciona mensajes vinculados al mismo buzón IMAP".into());
+                    }
+                    let entries = self.db.server_folders(&a.imap)?;
+                    let key = self.folder.clone();
+                    let name = entries
+                        .iter()
+                        .find(|(k, _)| *k == key)
+                        .map(|(_, n)| n.as_str());
+                    if (cmd == "remote-rename" || (cmd == "reconcile" && key != "inbox"))
+                        && name.is_none()
+                    {
+                        return Err("Selecciona primero una carpeta del servidor IMAP".into());
+                    }
+                    if cmd == "remote-trash" && entries.is_empty() {
+                        return Err("Usa «Carpetas del servidor IMAP» para localizar la papelera del proveedor".into());
+                    }
+                    let answer = ui(
+                        "server-action",
+                        json!({"operation":cmd,"email":a.email,"trash":self.db.setting("remote_trash")?,"count":ids.len(),"folder":name.unwrap_or("Recibidos"),"folders":entries}),
+                    );
+                    if answer["ok"] != true {
+                        return Ok(true);
+                    }
+                    let op = cmd.to_owned();
+                    status("Actualizando el servidor IMAP…");
+                    self.job = Some(thread::spawn(move || {
+                        let db = Store::open(&path)?;
+                        let info = match op.as_str() {
+                            "remote-move" | "remote-trash" => {
+                                let target = text(&answer, "destination");
+                                if op == "remote-trash" && db.wire_name(&a.imap, target)?.is_none()
+                                {
+                                    return Err("Selecciona la papelera del proveedor".into());
+                                }
+                                let info = a.move_imap(&db, &ids, target)?;
+                                if op == "remote-trash"
+                                    && db.configure(&[("remote_trash", target)]).is_err()
+                                {
+                                    return Ok((
+                                        format!("{info} · No se pudo recordar la carpeta"),
+                                        false,
+                                    ));
+                                }
+                                info
+                            }
+                            "remote-create" => a.create_imap_folder(&db, text(&answer, "name"))?,
+                            "remote-rename" => {
+                                a.rename_imap_folder(&db, &key, text(&answer, "name"))?
+                            }
+                            _ => a.reconcile_imap(&db, &key)?.to_string(),
+                        };
+                        Ok((info, false))
+                    }));
+                    return Ok(true);
+                }
                 if matches!(cmd, "push-flags" | "pull-flags") {
                     let Some(item) = &self.selected else {
                         return Ok(true);
@@ -932,10 +1123,10 @@ impl App {
                         let db = Store::open(&path)?;
                         if push {
                             a.push_flags(&db, id)?;
-                            Ok("Marcas actualizadas en el servidor IMAP".into())
+                            Ok(("Marcas actualizadas en el servidor IMAP".into(), false))
                         } else {
                             a.pull_flags(&db, id)?;
-                            Ok("Marcas locales actualizadas desde IMAP".into())
+                            Ok(("Marcas locales actualizadas desde IMAP".into(), false))
                         }
                     }));
                     return Ok(true);
@@ -953,14 +1144,14 @@ impl App {
                     if discover {
                         let entries = a.imap_folders()?;
                         let count = db.map_folders(&a.imap, &entries)?;
-                        return Ok(format!(
-                            "{count} carpetas IMAP. Selecciona una y pulsa F5 para descargar sus mensajes."
+                        return Ok((
+                            format!(
+                                "{count} carpetas IMAP. Selecciona una y pulsa F5 para descargar sus mensajes."
+                            ),
+                            false,
                         ));
                     }
-                    if let Some(wire) = db.wire_name(&a.imap, &folder)? {
-                        return Ok(a.sync_imap_folder(&db, &wire, &folder, older)?.to_string());
-                    }
-                    Ok(a.sync(&db, older)?.to_string())
+                    receiving::receive(&a, &db, &folder, older, false)
                 }));
                 return Ok(true);
             }
@@ -984,7 +1175,7 @@ impl App {
                     let path = self.path.clone();
                     status("Importando mensajes…");
                     self.job = Some(thread::spawn(move || {
-                        Ok(import(&Store::open(&path)?)?.to_string())
+                        Ok((import(&Store::open(&path)?)?.to_string(), false))
                     }));
                     return Ok(true);
                 }
@@ -1060,6 +1251,8 @@ pub fn run(
         profile_id: 0,
         global: false,
         session: None,
+        background: Background::default(),
+        interactive: !demo && screenshot.is_none(),
         folder: "inbox".into(),
         query: String::new(),
         page: 0,
@@ -1076,6 +1269,7 @@ pub fn run(
     if id == 0 {
         app.folder = app.db.startup_folder(&FOLDERS)?;
         app.refresh(None)?;
+        app.restore_session()?;
     } else if let Err(e) = app.switch(id) {
         app.refresh(None)?;
         status(&format!("No se ha podido abrir la cuenta anterior ({e})"));
@@ -1092,27 +1286,7 @@ pub fn run(
         loop {
             if app.job.as_ref().is_some_and(JoinHandle::is_finished) {
                 let job = app.job.take().unwrap();
-                let automatic = std::mem::take(&mut app.automatic);
-                match job.join().map_err(|_| "La tarea se interrumpió")? {
-                    Ok(report) if automatic && report.is_empty() => continue,
-                    Ok(report) => {
-                        status(&report);
-                        if automatic && app.db.setting("alerts")? == "1" {
-                            ui("notify", json!({}));
-                        }
-                    }
-                    Err(e) if automatic => {
-                        ui("schedule", json!({"minutes":0}));
-                        status(&format!(
-                            "Recepción automática en pausa. Pulsa Recibir para reintentar ({e})"
-                        ));
-                    }
-                    Err(e) => {
-                        status("Operación interrumpida");
-                        error(&e.to_string());
-                    }
-                }
-                app.refresh(app.selected.as_ref().map(|m| m.id))?;
+                app.finished(job.join().map_err(|_| "La tarea se interrumpió")?)?;
             }
             let event = ui("event", json!({"poll":app.job.is_some()}));
             match app.event(event) {

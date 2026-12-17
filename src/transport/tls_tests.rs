@@ -362,7 +362,19 @@ fn explicit_imap_flag_changes_over_tls_round_trip_only_the_two_requested_flags()
     let raw = b"Subject: probando marcas\r\n\r\nhola";
     db.receive(raw, true, true).unwrap();
     flags::init(&db).unwrap();
-    flags::record(&db, &a, &folders::Mailbox::INBOX, raw, 33, 80).unwrap();
+    flags::record(
+        &db,
+        &a,
+        &folders::Mailbox::INBOX,
+        raw,
+        33,
+        80,
+        flags::Flags {
+            read: true,
+            starred: true,
+        },
+    )
+    .unwrap();
     let id = db.received_id(raw, "inbox").unwrap().unwrap();
     for push in [true, false] {
         let link = flags::Link::load(&db, &a, id).unwrap();
