@@ -1,0 +1,206 @@
+//! ABI boundary for libcamel 64. Parts, headers and content types are borrowed
+//! from the root message; only new objects and newly allocated strings are freed.
+use super::{Attachment, Mail};
+use crate::Result;
+use std::ffi::{CStr, c_char, c_void};
+use std::ptr::{null, null_mut};
+type P = *mut c_void;
+type Str = *const c_char;
+#[repr(C)]
+struct Bytes {
+    data: *const u8,
+    len: u32,
+}
+#[link(name = "libcamel-1.2.so.64", kind = "dylib", modifiers = "+verbatim")]
+#[link(name = "libgobject-2.0.so.0", kind = "dylib", modifiers = "+verbatim")]
+#[link(name = "libglib-2.0.so.0", kind = "dylib", modifiers = "+verbatim")]
+unsafe extern "C" {
+    fn g_object_unref(o: P);
+    fn g_free(p: P);
+    fn g_type_check_instance_is_a(o: P, t: usize) -> i32;
+    fn camel_stream_mem_new_with_buffer(buf: *const u8, len: usize) -> P;
+    fn camel_stream_mem_new() -> P;
+    fn camel_stream_mem_get_byte_array(s: P) -> *const Bytes;
+    fn camel_mime_message_new() -> P;
+    fn camel_data_wrapper_construct_from_stream_sync(o: P, s: P, c: P, e: P) -> i32;
+    fn camel_data_wrapper_decode_to_stream_sync(o: P, s: P, c: P, e: P) -> isize;
+    fn camel_mime_message_get_subject(o: P) -> Str;
+    fn camel_mime_message_get_date(o: P, offset: *mut i32) -> i64;
+    fn camel_medium_get_header(o: P, key: Str) -> Str;
+    fn camel_header_decode_string(s: Str, charset: Str) -> *mut c_char;
+    fn camel_medium_get_content(o: P) -> P;
+    fn camel_multipart_get_type() -> usize;
+    fn camel_multipart_get_number(o: P) -> u32;
+    fn camel_multipart_get_part(o: P, i: u32) -> P;
+    fn camel_mime_part_get_filename(o: P) -> Str;
+    fn camel_mime_part_get_disposition(o: P) -> Str;
+    fn camel_mime_part_get_content_type(o: P) -> P;
+    fn camel_content_type_is(o: P, kind: Str, sub: Str) -> i32;
+    fn camel_content_type_param(o: P, key: Str) -> Str;
+    fn camel_mime_filter_html_new() -> P;
+    fn camel_mime_filter_filter(
+        o: P,
+        input: *mut u8,
+        len: usize,
+        pre: usize,
+        output: *mut *mut u8,
+        out_len: *mut usize,
+        out_pre: *mut usize,
+    );
+}
+struct Object(P);
+impl Drop for Object {
+    fn drop(&mut self) {
+        unsafe { g_object_unref(self.0) }
+    }
+}
+unsafe fn copy(p: Str) -> String {
+    if p.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(p) }
+            .to_string_lossy()
+            .trim()
+            .replace(['\r', '\n'], " ")
+    }
+}
+fn html_text(data: Vec<u8>) -> String {
+    if data.is_empty() {
+        return String::new();
+    }
+    unsafe {
+        let data = &mut [b"<html><body>".as_slice(), &data, b"</body></html>"].concat();
+        let filter = Object(camel_mime_filter_html_new());
+        let (mut output, mut len, mut pre) = (null_mut(), 0, 0);
+        camel_mime_filter_filter(
+            filter.0,
+            data.as_mut_ptr(),
+            data.len(),
+            0,
+            &mut output,
+            &mut len,
+            &mut pre,
+        );
+        if len == 0 || output.is_null() {
+            return String::new();
+        }
+        String::from_utf8_lossy(std::slice::from_raw_parts(output, len)).into_owned()
+    }
+}
+
+pub(super) fn parse(raw: &[u8]) -> Result<Mail> {
+    unsafe {
+        let input = Object(camel_stream_mem_new_with_buffer(raw.as_ptr(), raw.len()));
+        let msg = Object(camel_mime_message_new());
+        if camel_data_wrapper_construct_from_stream_sync(msg.0, input.0, null_mut(), null_mut())
+            == 0
+        {
+            return Err("No se pudo interpretar el correo".into());
+        }
+        let header = |key: &CStr| {
+            let p = camel_medium_get_header(msg.0, key.as_ptr());
+            if p.is_null() {
+                return String::new();
+            }
+            let decoded = camel_header_decode_string(p, null());
+            let s = copy(decoded);
+            g_free(decoded.cast());
+            s
+        };
+        let status = u32::from_str_radix(&header(c"X-Mozilla-Status"), 16).unwrap_or(0);
+        let mut m = Mail {
+            sender: header(c"From"),
+            to: header(c"To"),
+            subject: copy(camel_mime_message_get_subject(msg.0)),
+            message_id: header(c"Message-ID").trim_matches(['<', '>']).to_owned(),
+            reply_to: header(c"Reply-To"),
+            parent: header(c"In-Reply-To").trim_matches(['<', '>']).to_owned(),
+            date: camel_mime_message_get_date(msg.0, null_mut()),
+            expunged: status & 8 != 0,
+            read: status & 1 != 0 || header(c"Status").contains('R'),
+            starred: status & 4 != 0,
+            ..Mail::default()
+        };
+        let mut parts = vec![msg.0];
+        let mut html = None;
+        let mut visited = 0;
+        while let Some(part) = parts.pop() {
+            visited += 1;
+            if part.is_null() || visited > 2048 {
+                return Err("Estructura MIME no admitida".into());
+            }
+            let content = camel_medium_get_content(part);
+            if content.is_null() {
+                continue;
+            }
+            if g_type_check_instance_is_a(content, camel_multipart_get_type()) != 0 {
+                let count = camel_multipart_get_number(content);
+                if count > 2048 || parts.len() + count as usize > 2048 {
+                    return Err("Demasiadas partes MIME".into());
+                }
+                parts.extend(
+                    (0..count)
+                        .rev()
+                        .map(|i| camel_multipart_get_part(content, i)),
+                );
+                continue;
+            }
+            let ty = camel_mime_part_get_content_type(part);
+            if ty.is_null() {
+                continue;
+            }
+            let name = copy(camel_mime_part_get_filename(part));
+            let plain = camel_content_type_is(ty, c"text".as_ptr(), c"plain".as_ptr()) != 0;
+            let is_html = camel_content_type_is(ty, c"text".as_ptr(), c"html".as_ptr()) != 0;
+            let file = !name.is_empty()
+                || (!plain && !is_html)
+                || copy(camel_mime_part_get_disposition(part)).eq_ignore_ascii_case("attachment");
+            if !file && (!m.body.is_empty() || (is_html && html.is_some())) {
+                continue;
+            }
+            let out = Object(camel_stream_mem_new());
+            if camel_data_wrapper_decode_to_stream_sync(content, out.0, null_mut(), null_mut()) < 0
+            {
+                return Err("Contenido MIME no válido".into());
+            }
+            let buf = &*camel_stream_mem_get_byte_array(out.0);
+            let bytes = if buf.len == 0 {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(buf.data, buf.len as usize)
+            };
+            if file {
+                let clean = name
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches('.');
+                let name = if clean.is_empty() {
+                    format!("adjunto-{}.bin", m.files.len() + 1)
+                } else {
+                    clean.to_string()
+                };
+                m.files.push(Attachment {
+                    name,
+                    data: bytes.to_vec(),
+                });
+            } else {
+                let charset = copy(camel_content_type_param(ty, c"charset".as_ptr()));
+                let enc = encoding_rs::Encoding::for_label(charset.as_bytes())
+                    .unwrap_or(encoding_rs::UTF_8);
+                let text = enc.decode(bytes).0.replace("\r\n", "\n").replace('\0', "�");
+                if plain {
+                    m.body = text
+                } else {
+                    html = Some(text)
+                }
+            }
+        }
+        if m.body.is_empty()
+            && let Some(s) = html
+        {
+            m.body = html_text(s.into_bytes())
+        }
+        Ok(m)
+    }
+}

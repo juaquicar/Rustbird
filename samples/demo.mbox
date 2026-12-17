@@ -1,0 +1,85 @@
+From - Thu Dec 17 10:24:00 2026
+From: Clara Vidal <clara@example.org>
+To: Alex <alex@example.org>
+Date: Thu, 17 Dec 2026 10:24:00 +0100
+Message-ID: <ruta@example.org>
+Subject: Ruta por la costa norte
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="asturias"
+
+--asturias
+Content-Type: text/plain; charset=UTF-8
+
+Hola, Alex:
+
+Ya tengo lista la ruta del sábado. Saldremos de Llanes a las nueve, antes de que suba la marea. Son unos doce kilómetros hasta la última cala.
+
+Te adjunto el itinerario con las paradas y los horarios. ¿Te apetece llevar la cámara? La luz de la mañana en los acantilados promete.
+
+Nos vemos en la estación.
+
+Clara
+--asturias
+Content-Type: text/plain; charset=UTF-8
+Content-Disposition: attachment; filename="Itinerario.txt"
+
+09:00  Estación de Llanes
+10:30  Playa de Poo
+12:00  Celorio
+14:00  Comida junto al mar
+--asturias--
+From - Thu Dec 17 09:12:00 2026
+From: Pablo Rojas <pablo@example.org>
+To: alex@example.org
+Subject: Fotografías de la exposición
+Date: Thu, 17 Dec 2026 09:12:00 +0100
+X-Mozilla-Status: 0004
+Content-Type: text/plain; charset=UTF-8
+
+He seleccionado las ocho fotos que más me gustan del último viaje. Las copias en mate han quedado estupendas.
+
+¿Nos vemos en la galería a las seis?
+From - Wed Dec 16 19:45:00 2026
+From: Estudio Brisa <hola@example.org>
+To: alex@example.org
+Subject: Reunión del viernes
+Date: Wed, 16 Dec 2026 19:45:00 +0100
+Content-Type: text/html; charset=UTF-8
+
+<p>Confirmamos la reserva de la sala azul para el viernes a las 11:00.</p><p>Nos vemos en el estudio.</p>
+From - Wed Dec 16 17:20:00 2026
+From: Inés Mora <ines@example.org>
+To: alex@example.org
+Subject: Club de lectura de enero
+Date: Wed, 16 Dec 2026 17:20:00 +0100
+X-Mozilla-Status: 0001
+Content-Type: text/plain; charset=UTF-8
+
+El libro que elegimos para enero ya está disponible en la biblioteca municipal. Puedes recogerlo hasta el martes.
+From - Tue Dec 15 15:10:00 2026
+From: Miguel Ruiz <miguel@example.org>
+To: alex@example.org
+Subject: Los planos del taller
+Date: Tue, 15 Dec 2026 15:10:00 +0100
+X-Mozilla-Status: 0005
+Content-Type: text/plain; charset=UTF-8
+
+Por fin tenemos las medidas definitivas del taller. La mesa de madera cabe junto a la ventana.
+From - Tue Dec 15 11:00:00 2026
+From: Taller Norte <norte@example.org>
+To: alex@example.org
+Subject: Nuevo horario de invierno
+Date: Tue, 15 Dec 2026 11:00:00 +0100
+X-Mozilla-Status: 0001
+Content-Type: text/plain; charset=UTF-8
+
+A partir de esta semana abriremos de lunes a viernes de 9 a 18 horas.
+From - Mon Dec 14 14:30:00 2026
+From: Laura Molina <laura@example.org>
+To: alex@example.org
+Subject: Un café la semana que viene
+Date: Mon, 14 Dec 2026 14:30:00 +0100
+X-Mozilla-Status: 0001
+Content-Type: text/plain; charset=UTF-8
+
+¿Tienes un rato para tomar un café la semana que viene? Me encantaría saber cómo te va.
