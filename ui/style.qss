@@ -21,7 +21,7 @@ QPushButton:disabled { color:#a0aec2; }
 QPushButton#space { border-radius:10px; padding:10px; }
 QPushButton#space:hover, QPushButton#space:focus { background:#284769; }
 QPushButton#space:checked { background:#2771de; }
-QPushButton#nav { padding:9px 10px; font-size:15px; text-align:left; color:#304760; }
+QPushButton#nav { padding:6px 10px; font-size:15px; text-align:left; color:#304760; }
 QPushButton#nav:checked { background:#d9e8ff; color:#104fa9; font-weight:bold; }
 QPushButton#account { color:#233b58; font-weight:bold; font-size:14px; text-align:left; }
 QPushButton#account::menu-indicator { subcontrol-position:right center; right:6px; }
@@ -55,6 +55,6 @@ QMenu::item { padding:8px 22px; border-radius:4px; }
 QMenu::item:selected { background:#e3efff; }
 QMenu::separator { height:1px; margin:4px; background:#dce4ee; }
 QTreeWidget#folders { background:transparent; border:none; color:#344963; outline:none; }
-QTreeWidget#folders::item { padding:5px 0; border-radius:4px; }
+QTreeWidget#folders::item { padding:4px 0; border-radius:4px; }
 QTreeWidget#folders::item:selected { background:#d9e8ff; color:#104fa9; }
 QTreeWidget#folders::item:hover { background:#e8effa; }

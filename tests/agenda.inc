@@ -197,6 +197,66 @@ static void testAgenda() {
         button(d, "Cerrar")->click();
     });
     assert(call("agenda", {{"rows", QJsonArray{floating, universal}}}).isEmpty());
+    // Madrid sets its clocks forward on 26 March 2028. Both rows represent
+    // 09:00 there, displayed in the host's zone. UNTIL is inclusive in UTC.
+    Obj madrid{{"uid", "madrid"},          {"title", "Madrid"},
+               {"tzid", "Europe/Madrid"},  {"start", "20280319T090000"},
+               {"end", "20280319T100000"}, {"rrule", "FREQ=WEEKLY;UNTIL=20280326T070000Z"}};
+    QTimer::singleShot(0, [=] {
+        auto d = modal();
+        auto calendar = d->findChild<QCalendarWidget *>();
+        auto list = d->findChild<QListWidget *>();
+        calendar->setSelectedDate(QDate(2028, 3, 19));
+        assert(list->count() == 2);
+        for (int i = 0; i < 2; ++i) {
+            auto display = QDateTime(QDate(2028, 3, 19 + i * 7), QTime(8 - i, 0), Qt::UTC);
+            assert(list->item(i)->text().contains(
+                display.toLocalTime().toString("dd/MM/yyyy  HH:mm")));
+        }
+        assert(d->findChild<QPlainTextEdit *>()->toPlainText().contains("Europe/Madrid"));
+        list->setCurrentRow(1);
+        QTimer::singleShot(0, [=] {
+            auto editor = modal();
+            assert(choice(editor, "Zona horaria")->currentData() == "Europe/Madrid");
+            for (auto field : editor->findChildren<QDateTimeEdit *>())
+                if (field->accessibleName() == "Inicio")
+                    assert(field->time() == QTime(9, 0));
+            button(editor, "Guardar")->click();
+        });
+        button(d, "Editar")->click();
+    });
+    Obj edited = call("agenda", {{"rows", QJsonArray{madrid}}});
+    for (auto key : {"tzid", "start", "end", "rrule"})
+        assert(edited[key] == madrid[key]);
+
+    // The omitted Sunday must not consume COUNT.
+    Obj gap = madrid;
+    gap["start"] = "20280325T023000";
+    gap["end"] = "20280325T033000";
+    gap["rrule"] = "FREQ=DAILY;COUNT=2";
+    QTimer::singleShot(0, [=] {
+        auto d = modal();
+        auto list = d->findChild<QListWidget *>();
+        assert(list->count() == 2);
+        auto second = QDateTime(QDate(2028, 3, 27), QTime(0, 30), Qt::UTC).toLocalTime();
+        assert(list->item(1)->text().contains(second.toString("dd/MM/yyyy  HH:mm")));
+        QTimer::singleShot(0, [=] {
+            auto editor = modal();
+            choice(editor, "Zona horaria")->setCurrentText("Asia/Tokyo");
+            choice(editor, "Fin de la serie")->setCurrentIndex(1);
+            for (auto field : editor->findChildren<QDateEdit *>())
+                if (field->accessibleName() == "Último día")
+                    field->setDate(QDate(2028, 4, 1));
+            button(editor, "Guardar")->click();
+        });
+        button(d, "Editar")->click();
+    });
+    edited = call("agenda", {{"rows", QJsonArray{gap}}});
+    assert(edited["tzid"] == "Asia/Tokyo" && edited["start"] == gap["start"]);
+    assert(edited["rrule"] == "FREQ=DAILY;UNTIL=20280401T145959Z");
+    QTimer::singleShot(0, [=] { button(modal(), "Cerrar")->click(); });
+    assert(call("agenda", {{"rows", QJsonArray{edited}}}).isEmpty());
+
     call("agenda", {{"reminders", QJsonArray{daily}}});
     assert(qApp->findChild<QTimer *>("agendaReminders")->isActive());
     call("agenda", {{"reminders", QJsonArray{}}});

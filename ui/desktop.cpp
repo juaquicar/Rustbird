@@ -114,6 +114,7 @@ QPushButton *button(QString text, QString glyph = {}, QString style = {}, QStrin
 #include "dav_transport.inc"
 #include "dav.inc"
 #include "oauth.inc"
+#include "google.inc"
 #include "accounts.inc"
 #include "mailbox.inc"
 #include "saved.inc"
@@ -207,21 +208,30 @@ class MessageList : public QStyledItemDelegate {
     }
 };
 
+using SaveComposition = bool (*)(const void *, const char *);
+
 class Composer : public QDialog {
   public:
     using QDialog::QDialog;
-    bool modified = false;
+    bool modified = false, discarded = false;
     void reject() override {
         if (modified) {
-            auto choice = QMessageBox::question(
-                this, "Redactar", "¿Guardar los cambios en Borradores?",
-                QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Save);
-            if (choice == QMessageBox::Cancel)
-                return;
+            QMessageBox box(QMessageBox::Question, "Redactar",
+                            "¿Guardar los cambios en Borradores?",
+                            QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, this);
+            box.button(QMessageBox::Save)->setText("Guardar borrador");
+            box.button(QMessageBox::Discard)->setText("Descartar cambios");
+            box.button(QMessageBox::Cancel)->setText("Seguir redactando");
+            box.setDefaultButton(QMessageBox::Save);
+            box.setEscapeButton(QMessageBox::Cancel);
+            auto choice = box.exec();
             if (choice == QMessageBox::Save) {
                 accept();
                 return;
             }
+            if (choice != QMessageBox::Discard)
+                return;
+            discarded = true;
         }
         QDialog::reject();
     }
@@ -311,6 +321,7 @@ class Window : public QWidget {
                         {"file", attached->isChecked()}});
     }
     QWidget *folderSpacer = new QWidget;
+    QPushButton *loadFolders = button("  Cargar carpetas IMAP", "sync", "nav");
     QTreeWidget *folders = new QTreeWidget;
     Array paths;
     QString currentFolder;
@@ -381,6 +392,10 @@ class Window : public QWidget {
                 }
             }
             folders->expandToDepth(0);
+            if (auto root = nodes.value("IMAP")) {
+                for (int i = 0; i < root->childCount(); ++i)
+                    root->child(i)->setExpanded(true);
+            }
         }
         folders->setVisible(!paths.isEmpty());
         folderSpacer->setVisible(paths.isEmpty());
@@ -536,9 +551,15 @@ class Window : public QWidget {
         action("Nuevo mensaje", "compose");
         action("Recibir mensajes anteriores", "older");
         action("Recibir en todas las cuentas…", "check-profiles");
+        action("Crear copia de seguridad…", "backup");
         action("Importar correo…", "import");
         action("Importar perfil o Maildir…", "import-tree");
-        action("Carpetas del servidor IMAP…", "remote");
+        options->addAction("Carpetas del servidor IMAP…", this, [this] {
+            if (foldersPane->isHidden())
+                toggleFolders();
+            this->folders->expandAll();
+            notify("remote");
+        });
         auto server = options->addMenu("Acciones en el servidor IMAP");
         server->addAction("Recibir en todas las carpetas…", this,
                           [this] { notify("check-folders"); });
@@ -564,6 +585,9 @@ class Window : public QWidget {
         folderActions->addAction("Desplegar todas", this->folders, &QTreeWidget::expandAll);
         folderActions->addAction("Contraer todas", this->folders, &QTreeWidget::collapseAll);
         trayOptions(options);
+        auto googleServices = options->addMenu("Google");
+        googleServices->addAction("Google Contacts…", this, [this] { notify("google-contacts"); });
+        googleServices->addAction("Google Calendar…", this, [this] { notify("google-calendar"); });
         action("Contactos CardDAV…", "carddav");
         action("Calendario CalDAV…", "caldav");
         action("Estado de sincronización…", "sync-status");
@@ -582,6 +606,18 @@ class Window : public QWidget {
                     QMessageBox::Cancel) == QMessageBox::Yes)
                 notify("forget");
         });
+        options->addAction("Acerca de Rustbird", this, [this] {
+            QMessageBox box(this);
+            box.setWindowTitle("Acerca de Rustbird");
+            box.setIconPixmap(windowIcon().pixmap(64, 64));
+            box.setTextFormat(Qt::PlainText);
+            box.setText("Rustbird " + QCoreApplication::applicationVersion());
+            box.setInformativeText("Cliente de correo para Ubuntu\nRust · Qt " +
+                                   QString(qVersion()) +
+                                   "\nLicencia MIT\n\nPara conectar Google Contacts o Google "
+                                   "Calendar abre Menú → Google.");
+            box.exec();
+        });
         action("Salir", "close");
         menuButton->setMenu(options);
         row->addWidget(menuButton);
@@ -595,7 +631,7 @@ class Window : public QWidget {
         auto compose = button("  Redactar", "write", "compose", "Nuevo mensaje (Ctrl+N)");
         watch(compose, "compose");
         col->addWidget(compose);
-        col->addSpacing(17);
+        col->addSpacing(10);
         accountMenu->setMenu(accounts);
         accountMenu->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         col->addWidget(accountMenu);
@@ -632,6 +668,8 @@ class Window : public QWidget {
         watch(remote, "remote");
         local->addWidget(remote);
         col->addLayout(local);
+        watch(loadFolders, "remote");
+        col->addWidget(loadFolders);
         this->folders->setHeaderHidden(true);
         folders->setRootIsDecorated(true);
         folders->setIndentation(13);
@@ -777,11 +815,10 @@ class Window : public QWidget {
             statusCount->setText(n > 1 ? QString("%1 seleccionados").arg(n) : summary);
         });
         connect(list, &QListWidget::itemClicked, this, select);
-        connect(list, &QListWidget::currentItemChanged, this,
-                [this, select](QListWidgetItem *item) {
-                    if (!QApplication::mouseButtons())
-                        select(item);
-                });
+        connect(list, &QListWidget::currentItemChanged, this, [select](QListWidgetItem *item) {
+            if (!QApplication::mouseButtons())
+                select(item);
+        });
         col->addWidget(list, 1);
         return root;
     }
@@ -1005,6 +1042,7 @@ class Window : public QWidget {
     void clearSearch() { resetFilter(); }
     void render(const Obj &o) {
         QString key = str(o, "key");
+        loadFolders->setVisible(o["missingImap"].toBool());
         populateFolders(o["folders"].toArray(), key);
         auto caption = str(o, "account");
         auto color = str(o, "color");
@@ -1124,12 +1162,27 @@ class Window : public QWidget {
         notice->setText(s);
         notice->setVisible(!s.isEmpty());
     }
-    Obj compose(const Obj &o) {
+    Obj compose(const Obj &o, SaveComposition save, const void *context) {
         Composer dialog(this);
+        dialog.modified = o["modified"].toBool();
+        const bool recovering = o["recover"].toBool();
+        bool pending = false;
         dialog.setWindowTitle("Redactar · Rustbird");
         dialog.resize(720, 580);
         auto col = boxLayout<Col>(&dialog, 24, 22, 12);
-        col->addWidget(label("Redactar", "title"));
+        col->addWidget(label(recovering ? "Revisar borrador recuperado" : "Redactar", "title"));
+        if (recovering && o["stale"].toBool()) {
+            auto warning = label("El original cambió o ya no está. Se guardará una copia. "
+                                 "Comprueba Enviados antes de enviarla.",
+                                 "notice");
+            warning->setWordWrap(true);
+            col->addWidget(warning);
+        }
+        if (recovering && o["missing"].toBool()) {
+            auto warning = label("Faltan adjuntos. Vuelve a añadirlos antes de guardar.", "notice");
+            warning->setWordWrap(true);
+            col->addWidget(warning);
+        }
         col->addWidget(label("De   " + str(o, "email"), "muted"));
         QLineEdit to(str(o, "to")), topic(str(o, "subject"));
         to.setPlaceholderText("Para · separa las direcciones con comas");
@@ -1184,10 +1237,11 @@ class Window : public QWidget {
             attachments.setVisible(attachments.count() > 0);
         });
         auto queue = button("Guardar en Salida", {}, "chip", "Revisar y enviar más tarde");
+        queue->setEnabled(!recovering);
         connect(queue, &QPushButton::clicked, &dialog, [&] { dialog.done(3); });
         auto draft = button("Guardar borrador", {}, "chip"),
              send = button("Enviar", "sent", "primary");
-        send->setEnabled(o["send"].toBool());
+        send->setEnabled(!recovering && o["send"].toBool());
         if (o["login"].toBool())
             send->setText("Identificarse para enviar…");
         send->setAutoDefault(false);
@@ -1210,29 +1264,74 @@ class Window : public QWidget {
         row->addWidget(queue);
         row->addWidget(send);
         col->addLayout(row);
-        auto dirty = [&dialog] { dialog.modified = true; };
+        queue->setVisible(!recovering);
+        send->setVisible(!recovering);
+        auto fields = [&] {
+            return Obj{{"to", to.text()},         {"cc", cc.text()},      {"bcc", bcc.text()},
+                       {"subject", topic.text()}, {"body", text.plain()}, {"html", text.html()}};
+        };
+        auto notice = label("Copia local cada 5 s · sin adjuntos nuevos o reenviados", "muted");
+        col->addWidget(notice);
+        notice->setVisible(save != nullptr);
+        auto dirty = [&dialog, &pending, notice, save] {
+            if (save && !pending)
+                notice->setText("Cambios pendientes · copia local cada 5 s");
+            pending = true;
+            dialog.modified = true;
+        };
+        // One repeating timer also protects continuous typing. Keep the editor,
+        // cursor and undo history intact while the Rust callback commits a copy.
+        QTimer timer(&dialog);
+        timer.setObjectName("composeAutosave");
+        auto snapshot = [&] {
+            if (!save || !pending)
+                return;
+            auto data = fields();
+            Array parts;
+            for (int i = 0; i < attachments.count(); ++i) {
+                auto value = QJsonValue::fromVariant(attachments.item(i)->data(Qt::UserRole));
+                parts.append(value.isDouble() ? value : QJsonValue(QJsonValue::Null));
+            }
+            data["parts"] = parts;
+            pending =
+                !save(context, QJsonDocument(data).toJson(QJsonDocument::Compact).constData());
+            notice->setText(pending
+                                ? "Error de autoguardado · se volverá a intentar"
+                                : "Copia local a las " + QTime::currentTime().toString("HH:mm:ss") +
+                                      " · sin adjuntos nuevos o reenviados");
+        };
+        if (save) {
+            connect(&timer, &QTimer::timeout, &dialog, snapshot);
+            timer.start(5000);
+        }
         for (auto field : {&to, &cc, &bcc, &topic})
-            connect(field, &QLineEdit::textEdited, &dialog, dirty);
+            connect(field, &QLineEdit::textChanged, &dialog, dirty);
         text.watchEdits(dirty);
         connect(attachments.model(), &QAbstractItemModel::rowsInserted, &dialog, dirty);
         connect(attachments.model(), &QAbstractItemModel::rowsRemoved, &dialog, dirty);
         if (!to.text().isEmpty())
             text.setFocus();
         int result = dialog.exec();
+        timer.stop();
         if (!result)
-            return {};
+            return dialog.discarded ? Obj{{"discard", true}} : Obj{};
+        snapshot(); // Retain edits across validation and authentication dialogs.
         Array paths;
         for (int i = 0; i < attachments.count(); i++)
             paths.append(QJsonValue::fromVariant(attachments.item(i)->data(Qt::UserRole)));
-        return {
-            {"to", to.text().trimmed()}, {"cc", cc.text().trimmed()}, {"bcc", bcc.text().trimmed()},
-            {"subject", topic.text()},   {"body", text.plain()},      {"html", text.html()},
-            {"send", result == 2},       {"queue", result == 3},      {"paths", paths}};
+        auto data = fields();
+        for (auto key : {"to", "cc", "bcc"})
+            data[key] = str(data, key).trimmed();
+        data["send"] = !recovering && result == 2;
+        data["queue"] = !recovering && result == 3;
+        data["paths"] = paths;
+        return data;
     }
 };
 } // namespace
 
-extern "C" const char *rustbird_ui(const char *command, const char *input) {
+static const char *dispatch(const char *command, const char *input, SaveComposition save,
+                            const void *context) {
     static int argc = 1;
     static char name[] = "rustbird";
     static char *argv[] = {name, nullptr};
@@ -1252,6 +1351,7 @@ extern "C" const char *rustbird_ui(const char *command, const char *input) {
     const QByteArray cmd(command);
     Obj answer;
     if (cmd == "init") {
+        app.setApplicationVersion(str(o, "version"));
         app.setStyle("Fusion");
         auto palette = app.style()->standardPalette();
         palette.setColor(QPalette::Highlight, QColor("#1966d5"));
@@ -1393,6 +1493,18 @@ extern "C" const char *rustbird_ui(const char *command, const char *input) {
             answer["password"] = pass.text();
     } else if (cmd == "delivery")
         answer = deliveryDialog(win.get(), o);
+    else if (cmd == "backup") {
+        auto parent = QFileDialog::getExistingDirectory(
+            win.get(), "Guardar copia sin cifrar de todos los buzones en una carpeta nueva");
+        if (!parent.isEmpty())
+            answer["path"] = QDir(parent).filePath(
+                "Rustbird-" + QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss"));
+    } else if (cmd == "google-request")
+        answer = google::request(win.get(), o);
+    else if (cmd == "google-settings")
+        answer = google::settings(win.get(), o);
+    else if (cmd == "google-calendars")
+        answer = google::chooseCalendar(win.get(), o);
     else if (cmd == "dav-request")
         answer = davRequest(win.get(), o);
     else if (cmd == "dav-settings")
@@ -1421,8 +1533,35 @@ extern "C" const char *rustbird_ui(const char *command, const char *input) {
     else if (cmd == "agenda")
         answer = agendaDialog(win.get(), o);
     else if (cmd == "compose")
-        answer = win->compose(o);
-    else if (cmd == "new-folder") {
+        answer = win->compose(o, save, context);
+    else if (cmd == "recover-compose") {
+        QMessageBox box(QMessageBox::Question, "Redacción interrumpida", "", QMessageBox::NoButton,
+                        win.get());
+        box.setTextFormat(Qt::PlainText);
+        box.setText("Hay un mensaje sin terminar. ¿Quieres revisarlo?\n\n" + str(o, "email") +
+                    "\n" + str(o, "subject").left(120));
+        QString note = "Solo podrás guardarla en Borradores. No se enviará ningún mensaje.";
+        if (o["edit"].toBool())
+            note += "\nAl guardar se sustituirá el borrador original si sigue disponible.";
+        if (o["missing"].toBool())
+            note += "\nTendrás que volver a añadir los adjuntos que faltan.";
+        box.setInformativeText(note);
+        auto later = box.addButton("Más tarde", QMessageBox::RejectRole);
+        auto discard = box.addButton("Descartar copia", QMessageBox::DestructiveRole);
+        auto review = box.addButton("Revisar borrador", QMessageBox::AcceptRole);
+        if (o["damaged"].toBool()) {
+            box.setText("La copia de recuperación está dañada.");
+            box.setInformativeText("Puedes conservarla para revisarla más tarde o descartarla.");
+            review->setEnabled(false);
+        }
+        box.setDefaultButton(review->isEnabled() ? review : later);
+        box.setEscapeButton(later);
+        box.exec();
+        if (box.clickedButton() == review && review->isEnabled())
+            answer["action"] = "review";
+        else if (box.clickedButton() == discard)
+            answer["action"] = "discard";
+    } else if (cmd == "new-folder") {
         bool ok = false;
         auto name = QInputDialog::getText(win.get(), "Crear carpeta",
                                           "Nombre o ruta, por ejemplo Trabajo/Clientes",
@@ -1452,4 +1591,13 @@ extern "C" const char *rustbird_ui(const char *command, const char *input) {
     }
     output = QJsonDocument(answer).toJson(QJsonDocument::Compact);
     return output.constData();
+}
+
+extern "C" const char *rustbird_ui(const char *command, const char *input) {
+    return dispatch(command, input, nullptr, nullptr);
+}
+
+extern "C" const char *rustbird_compose(const char *input, SaveComposition save,
+                                        const void *context) {
+    return dispatch("compose", input, save, context);
 }

@@ -18,6 +18,7 @@ static Obj event() {
 #include "contacts.inc"
 #include "agenda.inc"
 #include "rich.inc"
+#include "autosave.inc"
 #include "rules.inc"
 #include "saved.inc"
 #include "feeds.inc"
@@ -25,11 +26,37 @@ static Obj event() {
 #include "accounts.inc"
 #include "dav_transport.inc"
 #include "dav.inc"
+#include "google.inc"
 static QPushButton *control(QWidget *w, QString name) {
     for (auto b : w->findChildren<QPushButton *>())
         if (b->accessibleName() == name)
             return b;
     qFatal("Missing control");
+}
+static void testImapFolders(QWidget *w) {
+    auto tree = w->findChild<QTreeWidget *>("folders");
+    auto load = button(w, "Cargar carpetas IMAP");
+    call("list", {{"key", "inbox"}, {"missingImap", true}});
+    assert(!tree->isVisible() && load->isVisible());
+    load->click();
+    assert(event()["cmd"] == "remote");
+    call("list", {{"key", "inbox"},
+                  {"folders", QJsonArray{QJsonArray{"local-imap-1", "IMAP/Proyectos/2026"}}}});
+    assert(tree->isVisible() && !load->isVisible());
+    auto root = tree->topLevelItem(0);
+    assert(root->text(0) == "IMAP" && root->isExpanded() && root->child(0)->isExpanded());
+    tree->setCurrentItem(root->child(0)->child(0));
+    auto selected = event();
+    assert(selected["cmd"] == "folder" && selected["key"] == "local-imap-1");
+    control(w, "Mostrar u ocultar carpetas (F9)")->click();
+    assert(!tree->isVisible());
+    for (auto action : control(w, "Menú de Rustbird")->menu()->actions()) {
+        if (action->text() == "Carpetas del servidor IMAP…")
+            action->trigger();
+    }
+    assert(tree->isVisible() && event()["cmd"] == "remote");
+    call("list", {{"key", "inbox"}});
+    assert(!load->isVisible() && !tree->isVisible());
 }
 static void testReading(QWidget *w) {
     auto split = w->findChild<QSplitter *>();
@@ -156,12 +183,15 @@ int main() {
     auto settings = call("settings", {{"email", "uno@example.org"}});
     assert(settings["password"] == "test" && settings["oauth"].toBool());
     testDavTransport();
+    testDiscovery();
     testDavDialogs();
     testOAuth();
+    testGoogle();
     testAccounts(w);
     testContacts();
     testAgenda();
     testRich();
+    testAutosave();
     testRules();
     testSaved();
     testFeeds();
@@ -176,6 +206,7 @@ int main() {
         0, [] { button(QApplication::activeModalWidget(), "Volver a Borradores")->click(); });
     assert(call("resolve")["accepted"] == false);
     testReading(w);
+    testImapFolders(w);
     QTimer::singleShot(0, [] {
         auto dlg = QApplication::activeModalWidget();
         auto raw = dlg->findChild<QPlainTextEdit *>();

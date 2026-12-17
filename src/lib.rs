@@ -1,4 +1,5 @@
 pub mod agenda;
+pub mod backup;
 pub mod contacts;
 mod conversations;
 pub mod dav;

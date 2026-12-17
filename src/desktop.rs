@@ -1,3 +1,5 @@
+#[path = "autosave.rs"]
+mod autosave;
 #[path = "batch.rs"]
 mod batch;
 #[path = "receiving.rs"]
@@ -204,7 +206,13 @@ impl App {
             .iter()
             .find(|r| Some(r.id) == preferred)
             .or_else(|| rows.first());
-        let folders = self.db.folders()?;
+        let mut folders = self.db.folders()?;
+        // Keep the server tree above potentially long lists of imported folders.
+        folders.sort_by_key(|(key, _)| !key.starts_with("local-imap-"));
+        let configured = Account::load(&self.db)?;
+        let missing_imap = !self.demo
+            && configured.uses_imap()
+            && !self.db.has_server_folders(&configured.imap)?;
         let title = FOLDERS
             .iter()
             .find(|(k, _)| *k == folder)
@@ -294,7 +302,7 @@ impl App {
         ui(
             "list",
             json!({"title":title,"folders":folders,"key":folder,"rows":items,"account":account,"accounts":accounts,"active":self.profile_id,
-            "summary":format!("{account}    ·    {stats}"),
+            "missingImap":missing_imap, "summary":format!("{account}    ·    {stats}"),
             "color":self.db.setting("account_color")?,"startup":self.db.startup_folder(&FOLDERS)?,"sort":sort,
             "count":if count==0{String::new()}else{count.to_string()},"prev":self.page>0,"next":more,"page":page,
             "selected":selected.map(|i|i.id),"keep":preferred.is_some(),"empty":empty,"hint":hint,
@@ -398,7 +406,14 @@ impl App {
         self.query.clear();
         self.selected = None;
         ui("clear-filter", json!({}));
-        self.refresh(None)
+        self.refresh(None)?;
+        if changed {
+            if let Err(e) = self.preview_folder() {
+                status(&e.to_string());
+            }
+            self.recover_compositions();
+        }
+        Ok(())
     }
     fn settings(&mut self, add: bool) -> Result<bool> {
         let profiles = self
@@ -449,13 +464,21 @@ impl App {
                     }
                     self.background = Background::default();
                     let stored = s.persist(&self.db, v["remember"] == true, previous.as_ref());
+                    let list = s.account.uses_imap() && !s.account.password.is_empty();
                     self.background.session = Some(s);
                     self.schedule()?;
+                    if list {
+                        self.request_listing(true);
+                    }
                     self.refresh(self.selected.as_ref().map(|i| i.id))?;
                     if let Err(e) = stored {
                         error(&format!("Cuenta guardada. Comprueba el llavero · {e}"));
                     }
-                    status("Cuenta guardada. Pulsa F5 para recibir correo.");
+                    status(if list {
+                        "Cuenta guardada. Buscando carpetas IMAP…"
+                    } else {
+                        "Cuenta guardada. Pulsa F5 para recibir correo."
+                    });
                     return Ok(true);
                 }
                 Ok(None) => return Ok(false),
@@ -485,13 +508,22 @@ impl App {
         self.schedule()
     }
     fn compose(&mut self, cmd: &str, initial: Mail) -> Result<()> {
+        let editor = autosave::Editor::new(&self.db, &self.path)?;
+        self.compose_editor(cmd, initial, editor)
+    }
+    fn compose_editor(
+        &mut self,
+        cmd: &str,
+        initial: Mail,
+        mut editor: autosave::Editor,
+    ) -> Result<()> {
+        let recovering = cmd == "recover";
         let mut a = self.account()?;
         let mut m = Mail {
             sender: a.email.clone(),
             ..initial
         };
-        let mut draft = None;
-        if cmd != "compose" {
+        if !recovering && cmd != "compose" {
             let Some(item) = &self.selected else {
                 return Ok(());
             };
@@ -503,7 +535,8 @@ impl App {
                 "edit" if matches!(item.folder.as_str(), "drafts" | "outbox") => {
                     m = original;
                     m.sender = a.email.clone();
-                    draft = Some(item.id);
+                    editor.draft = Some(item.id);
+                    editor.origins = (0..m.files.len()).map(Some).collect();
                 }
                 "reply" | "reply-all" => {
                     m.to = mail::address(if original.reply_to.is_empty() {
@@ -538,7 +571,7 @@ impl App {
                 _ => return Ok(()),
             }
         }
-        if cmd != "edit" {
+        if !recovering && cmd != "edit" {
             let signature = self.db.setting("signature")?;
             if !signature.is_empty() {
                 let at = if cmd == "compose" { m.body.len() } else { 0 };
@@ -546,22 +579,42 @@ impl App {
             }
         }
         let suggestions = contacts::suggestions(&self.db)?;
-        let ready = !self.demo && !a.email.is_empty() && !a.smtp.is_empty();
+        // Recovery can only produce a local draft. A subsequent, explicit
+        // edit is required to send, with the usual delivery checks.
+        let ready = !recovering && !self.demo && !a.email.is_empty() && !a.smtp.is_empty();
+        let mut modified = recovering;
         let (raw, draft_id, send, queued) = loop {
-            let from = if self.demo {
+            let from = if recovering {
+                if a.email.is_empty() {
+                    "Borrador local"
+                } else {
+                    &a.email
+                }
+            } else if self.demo {
                 "Demo local"
             } else if !ready {
                 "Borrador local · configura SMTP en Mi cuenta para enviar"
             } else {
                 &a.email
             };
-            let v = ui(
-                "compose",
-                json!({"email":from,"suggestions":suggestions,"to":m.to,"cc":m.cc,"bcc":m.bcc,"subject":m.subject,"body":m.body,"html":m.html,"files":files(&m),"send":ready,"login":a.password.is_empty() && ready}),
+            let v = editor.dialog(
+                &self.db,
+                &m.parent,
+                json!({"email":from,"suggestions":suggestions,"to":m.to,"cc":m.cc,"bcc":m.bcc,
+                    "subject":m.subject,"body":m.body,"html":m.html,"files":files(&m),
+                    "send":ready,"login":a.password.is_empty() && ready,
+                    "modified":modified,"recover":recovering,"missing":editor.missing,"stale":editor.stale}),
             );
+            if v["discard"] == true {
+                editor.discard(&self.db)?;
+                return Ok(());
+            }
             let Some(paths) = v["paths"].as_array() else {
                 return Ok(());
             };
+            modified = true;
+            let send = ready && v["send"] == true;
+            let queue = !recovering && v["queue"] == true;
             m.to = text(&v, "to").to_owned();
             m.cc = text(&v, "cc").to_owned();
             m.bcc = text(&v, "bcc").to_owned();
@@ -571,20 +624,23 @@ impl App {
                 "" => None,
                 s => Some(s.to_owned()),
             };
-            if v["send"] == true {
+            if send {
                 self.renew()?;
             }
             a = self.account()?;
             let result = (|| -> Result<mail::Outgoing> {
                 let mut attachments = Vec::new();
+                let mut origins = Vec::new();
                 let mut left: usize = 24 * 1024 * 1024;
                 for path in paths {
                     let file = if let Some(index) = path.as_u64() {
+                        origins.push(editor.origins.get(index as usize).copied().flatten());
                         m.files
                             .get(index as usize)
                             .ok_or("No se encuentra el adjunto")?
                             .clone()
                     } else {
+                        origins.push(None);
                         let p = Path::new(path.as_str().ok_or("Ruta inválida")?);
                         let file = File::open(p)?;
                         if !file.metadata()?.is_file() {
@@ -607,33 +663,31 @@ impl App {
                     attachments.push(file);
                 }
                 m.files = attachments;
+                editor.origins = origins;
                 let data = mail::Outgoing::new(&m)?;
-                if v["send"] == true || v["queue"] == true {
+                if send || queue {
                     data.recipients()?;
                 }
                 Ok(data)
             })();
             match result {
                 Err(e) => error(&e.to_string()),
-                Ok(_) if ready && v["send"] == true && a.password.is_empty() => {
+                Ok(_) if send && a.password.is_empty() => {
                     if let Err(e) = self.identify() {
                         error(&e.to_string());
                     }
                     a = self.account()?;
                     // Return to composition for a final check after authentication.
                 }
-                Ok(data) => match self.db.save(
+                Ok(data) => match self.db.save_composed(
                     data.local(),
-                    if v["queue"] == true {
-                        "outbox"
-                    } else {
-                        "drafts"
-                    },
-                    draft,
+                    if queue { "outbox" } else { "drafts" },
+                    editor.draft,
+                    editor.slot,
                 ) {
                     Err(e) => error(&e.to_string()),
                     Ok(id) => {
-                        break (data, id, ready && v["send"] == true, v["queue"] == true);
+                        break (data, id, send, queue);
                     }
                 },
             }
@@ -760,6 +814,7 @@ impl App {
                 self.folder = text(&v, "key").to_owned();
                 self.query.clear();
                 self.page = 0;
+                self.preview_folder()?;
             }
             "filter" => {
                 self.global = v["global"] == true;
@@ -860,6 +915,37 @@ impl App {
                 } else {
                     "Recuperado en Borradores"
                 });
+            }
+            "backup" => {
+                if !self.interactive {
+                    return Err("Abre el perfil normal para hacer una copia".into());
+                }
+                let path = ui("backup", json!({}));
+                if let Some(dest) = path["path"].as_str().filter(|p| !p.is_empty()) {
+                    let root = self.path.with_file_name("mail.sqlite3");
+                    let dir = PathBuf::from(dest);
+                    status("Creando copia de seguridad…");
+                    self.job = Some(thread::spawn(move || {
+                        let count = rustbird::backup::create(&root, &dir)?;
+                        Ok((
+                            format!("Copia verificada de {count} buzones en {}", dir.display()),
+                            false,
+                        ))
+                    }));
+                }
+                return Ok(true);
+            }
+            "google-contacts" | "google-calendar" => {
+                if !self.interactive {
+                    return Err("Abre el perfil normal para conectar Google".into());
+                }
+                let calendar = cmd == "google-calendar";
+                let sync = rustbird::dav::google::run(&self.db, calendar, ui);
+                if calendar {
+                    agenda::refresh_reminders(&self.db, ui)?;
+                }
+                sync?;
+                return Ok(true);
             }
             "carddav" | "caldav" => {
                 if !self.interactive {
@@ -1179,6 +1265,11 @@ impl App {
                 }
                 let older = cmd == "older";
                 let discover = cmd == "remote";
+                if a.uses_imap()
+                    && (discover || cmd == "sync" && !self.db.has_server_folders(&a.imap)?)
+                {
+                    self.request_listing(!discover);
+                }
                 let folder = self.folder.clone();
                 status(if discover {
                     "Buscando carpetas IMAP…"
@@ -1188,14 +1279,7 @@ impl App {
                 self.job = Some(thread::spawn(move || {
                     let db = Store::open(&path)?;
                     if discover {
-                        let entries = a.imap_folders()?;
-                        let count = db.map_folders(&a.imap, &entries)?;
-                        return Ok((
-                            format!(
-                                "{count} carpetas IMAP. Selecciona una y pulsa F5 para descargar sus mensajes."
-                            ),
-                            false,
-                        ));
+                        return Ok((receiving::list_folders(&a, &db)?, false));
                     }
                     receiving::receive(&a, &db, &folder, older, false)
                 }));
@@ -1282,7 +1366,7 @@ pub fn run(
 ) -> Result<()> {
     ui(
         "init",
-        json!({"style":include_str!("../ui/style.qss"),"logo":include_str!("../ui/rustbird.svg"),"folders":FOLDERS,"tags":TAGS}),
+        json!({"version":env!("CARGO_PKG_VERSION"),"style":include_str!("../ui/style.qss"),"logo":include_str!("../ui/rustbird.svg"),"folders":FOLDERS,"tags":TAGS}),
     );
     let profiles = if demo {
         None
@@ -1316,6 +1400,9 @@ pub fn run(
         app.folder = app.db.startup_folder(&FOLDERS)?;
         app.refresh(None)?;
         app.restore_session()?;
+        if let Err(e) = app.preview_folder() {
+            status(&e.to_string());
+        }
     } else if let Err(e) = app.switch(id) {
         app.refresh(None)?;
         status(&format!("No se ha podido abrir la cuenta anterior ({e})"));
@@ -1323,6 +1410,7 @@ pub fn run(
     app.start_peers()?;
     if app.interactive && app.profile_id == 0 {
         agenda::refresh_reminders(&app.db, ui)?;
+        app.recover_compositions();
     }
     if let Some(m) = initial {
         ui("show", json!({}));

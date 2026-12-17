@@ -54,9 +54,9 @@ static void testOAuth() {
     });
 
     QString previousState;
-    for (QString name : {"google", "microsoft"}) {
+    for (QString name : {"google", "microsoft", "google-contacts", "google-calendar"}) {
         auto service = oauth::provider(name);
-        const bool google = name == "google";
+        const bool google = name.startsWith("google");
         assert(service.authorize.scheme() == "https" && service.token.scheme() == "https");
         assert(service.authorize.host() ==
                (google ? "accounts.google.com" : "login.microsoftonline.com"));
@@ -82,7 +82,16 @@ static void testOAuth() {
             assert(url.toEncoded().contains("login_hint=ana%2Btest%40example.org"));
             auto scope = query.queryItemValue("scope", QUrl::FullyDecoded);
             if (google) {
-                assert(scope == "https://mail.google.com/");
+                if (name == "google")
+                    assert(scope == "https://mail.google.com/");
+                else {
+                    assert(scope.contains("openid") && scope.contains("userinfo.email"));
+                    assert(!scope.contains("mail.google.com"));
+                    assert(scope.contains("auth/contacts") == (name == "google-contacts"));
+                    assert(scope.contains("auth/calendar.events") == (name == "google-calendar"));
+                    assert(scope.contains("auth/calendar.calendarlist.readonly") ==
+                           (name == "google-calendar"));
+                }
                 assert(query.queryItemValue("access_type") == "offline");
             } else {
                 assert(scope.contains("offline_access"));
@@ -128,7 +137,7 @@ static void testOAuth() {
         response["refresh_token"] = "rotated";
         assert(oauth::run(nullptr, user, service, closed)["refresh"] == "rotated");
     }
-    assert(requests == 6);
+    assert(requests == 12);
     auto google = oauth::provider("google");
     google.token = endpoint;
     Obj account{{"provider", "google"}, {"client_id", "id"}};
@@ -139,10 +148,10 @@ static void testOAuth() {
            }).isEmpty());
     auto failure = oauth::run(nullptr, account, google, [](const QUrl &) { return false; });
     assert(failure.contains("error"));
-    assert(requests == 6);
+    assert(requests == 12);
     oauth::Form refresh{{"refresh_token", "sensitive"}};
     status = 307;
-    assert(oauth::exchange(google, refresh).contains("error") && requests == 7);
+    assert(oauth::exchange(google, refresh).contains("error") && requests == 13);
     status = 400;
     response = {{"error", "invalid_grant"}, {"error_description", "sensitive"}};
     auto error = oauth::exchange(google, refresh);

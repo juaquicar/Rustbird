@@ -195,12 +195,15 @@ static Obj listing(const QUrl &base, bool contacts, const QByteArray &data) {
     return {{"entries", entries}};
 }
 
+#include "dav_discovery.inc"
+
 static Obj request(QWidget *parent, const Obj &o, const QUrl &base, int timeoutMs = 30000) {
     const auto kind = o["kind"].toString(), method = o["method"].toString();
     const auto user = o["user"].toString(), password = o["password"].toString();
     const auto tag = o["etag"].toString();
-    const bool contacts = kind == "contacts", list = method == "list", get = method == "get",
-               put = method == "put", remove = method == "delete";
+    const bool contacts = kind == "contacts", probe = method == "discover",
+               list = method == "list" || probe, get = method == "get", put = method == "put",
+               remove = method == "delete";
     if ((!contacts && kind != "calendar") || (!list && !get && !put && !remove))
         return failure("Operación DAV no válida.");
     if (user.isEmpty() || user.contains(':') || password.isEmpty())
@@ -228,9 +231,10 @@ static Obj request(QWidget *parent, const Obj &o, const QUrl &base, int timeoutM
         req.setRawHeader("Depth", "1");
         req.setRawHeader("Content-Type", "application/xml; charset=utf-8");
         reply = network.sendCustomRequest(req, "PROPFIND",
-                                          QByteArray("<d:propfind xmlns:d=\"DAV:\"><d:prop>"
-                                                     "<d:resourcetype/><d:getetag/>"
-                                                     "</d:prop></d:propfind>"));
+                                          probe ? discoveryQuery(contacts)
+                                                : QByteArray("<d:propfind xmlns:d=\"DAV:\"><d:prop>"
+                                                             "<d:resourcetype/><d:getetag/>"
+                                                             "</d:prop></d:propfind>"));
     } else if (put) {
         const auto body = o["body"].toString().toUtf8();
         if (body.isEmpty() || body.size() > maxResource)
@@ -286,6 +290,8 @@ static Obj request(QWidget *parent, const Obj &o, const QUrl &base, int timeoutM
                                : status == 200 || status == 204 || (put && status == 201);
     if (!success)
         return failure("Respuesta inesperada del servidor DAV.", status);
+    if (probe)
+        return discovery(base, contacts, reply->readAll());
     if (list)
         return listing(base, contacts, reply->readAll());
 

@@ -176,3 +176,88 @@ fn vcard_import_reopen_export_and_roundtrip() {
     drop(saved);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn multiple_addresses_are_one_contact_and_conflicts_are_atomic() {
+    let db = db();
+    let principal = "first@example.org";
+    let extra = "extra@example.org";
+    let action = |contact: Value| json!({"action":"save","contact":contact});
+    let (book, err) = submit(
+        &db,
+        action(json!({"name":"Ada","email":principal,"other_emails":[extra]})),
+    );
+    assert!(err.is_none());
+    assert_eq!(book["rows"].as_array().unwrap().len(), 1);
+    let id = &book["rows"][0]["id"];
+    assert_eq!(book["rows"][0]["other_emails"], json!([extra]));
+    assert_eq!(contacts::suggestions(&db).unwrap(), [extra, principal]);
+    let to = contacts::run_for(
+        &db,
+        |_, data| {
+            assert_eq!(&data["selected"], id);
+            assert!(data["edit"].is_null());
+            json!({"action":"write","id":id,"email":extra})
+        },
+        "",
+        "EXTRA@example.org",
+    )
+    .unwrap();
+    assert_eq!(to.as_deref(), Some(extra));
+    assert!(
+        contacts::run(
+            &db,
+            |_, _| json!({"action":"write","id":id,"email":"other@example.org"})
+        )
+        .is_err()
+    );
+
+    let other = "other@example.org";
+    let (book, err) = submit(&db, action(json!({"email":other})));
+    assert!(err.is_none());
+    for candidate in [
+        json!({"email":"EXTRA@example.org"}),
+        json!({"email":"new@example.org","other_emails":[principal]}),
+        json!({"id":id,"email":"new@example.org","other_emails":[extra,other]}),
+        json!({"id":id,"email":principal,"other_emails":[extra,"EXTRA@example.org"]}),
+        json!({"id":id,"email":principal,"other_emails":["not valid"]}),
+    ] {
+        let (after, err) = submit(&db, action(candidate));
+        assert!(err.is_some());
+        assert_eq!(after["rows"], book["rows"]);
+    }
+    let (changed, err) = submit(
+        &db,
+        action(json!({"id":id,"email":extra,"other_emails":[principal]})),
+    );
+    assert!(err.is_none());
+    assert_eq!(changed["selected"], *id);
+    assert!(submit(&db, json!({"action":"delete","id":id})).1.is_none());
+    assert_eq!(contacts::suggestions(&db).unwrap(), [other]);
+}
+
+#[test]
+fn secondary_addresses_survive_reopen_and_export_as_one_vcard() {
+    let root = std::env::temp_dir().join(format!("rustbird-multi-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let path = root.join("profile.sqlite");
+    let output = root.join("book.vcf");
+    let contact = json!({"email":"a@example.org","other_emails":["z@example.org","b@example.org"]});
+    let (_, err) = submit(
+        &Store::open(&path).unwrap(),
+        json!({"action":"save","contact":contact}),
+    );
+    assert!(err.is_none());
+    let saved = Store::open(&path).unwrap();
+    let (book, err) = submit(&saved, json!({"action":"export","path":output}));
+    assert!(err.is_none());
+    assert_eq!(book["rows"][0]["other_emails"], contact["other_emails"]);
+    let text = fs::read_to_string(&output).unwrap();
+    assert_eq!(text.matches("BEGIN:VCARD").count(), 1);
+    assert!(text.contains("EMAIL:a@example.org\r\nEMAIL:z@example.org\r\nEMAIL:b@example.org\r\n"));
+    let (after, err) = submit(&saved, json!({"action":"import","path":output}));
+    assert!(err.is_none());
+    assert_eq!(after["rows"], book["rows"]);
+    drop(saved);
+    fs::remove_dir_all(root).unwrap();
+}

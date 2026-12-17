@@ -2,13 +2,16 @@ mod desktop;
 use rustbird::{Result, store::Store};
 use std::{env, fs, os::unix::fs::DirBuilderExt, path::PathBuf};
 
-fn profile() -> Result<PathBuf> {
+fn profile_dir() -> Result<PathBuf> {
     let data = env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share")))
         .ok_or("Define HOME o XDG_DATA_HOME")?;
-    let dir = data.join("rustbird");
+    Ok(data.join("rustbird"))
+}
+fn profile() -> Result<PathBuf> {
+    let dir = profile_dir()?;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -37,9 +40,29 @@ fn run() -> Result<()> {
     }
     if matches!(command.as_deref(), Some("-h" | "--help")) {
         println!(
-            "Rustbird {}\n\nrustbird [--demo]                 Abrir la interfaz de correo\nrustbird mailto:ana@ejemplo.es   Redactar un mensaje sin enviarlo\nrustbird --import ARCHIVO...      Importar EML o mbox\nrustbird --import-tree DIRECTORIO Importar una copia de perfil o Maildir\nrustbird --search CONSULTA        Buscar hasta 40 mensajes\nrustbird --show ID                Mostrar el texto de un mensaje\nrustbird --demo --snapshot PNG    Capturar una vista de ejemplo",
+            "Rustbird {}\n\nrustbird [--demo]                 Abrir la interfaz de correo\nrustbird mailto:ana@ejemplo.es   Redactar un mensaje sin enviarlo\nrustbird --import ARCHIVO...      Importar EML o mbox\nrustbird --import-tree DIRECTORIO Importar una copia de perfil o Maildir\nrustbird --search CONSULTA        Buscar hasta 40 mensajes\nrustbird --show ID                Mostrar el texto de un mensaje\nrustbird --backup CARPETA         Copiar todos los buzones a una carpeta nueva\nrustbird --verify-backup CARPETA  Verificar las sumas BLAKE3 de la copia\nrustbird --restore-backup CARPETA Restaurar solo en un perfil inexistente\nrustbird --demo --snapshot PNG    Capturar una vista de ejemplo",
             env!("CARGO_PKG_VERSION")
         );
+        return Ok(());
+    }
+    if let Some(op @ ("--backup" | "--verify-backup" | "--restore-backup")) = command.as_deref() {
+        let folder = PathBuf::from(args.next().ok_or("Falta la carpeta de la copia")?);
+        if demo || args.next().is_some() {
+            return Err("Consulta rustbird --help".into());
+        }
+        let n = match op {
+            "--backup" => rustbird::backup::create(&profile_dir()?.join("mail.sqlite3"), &folder)?,
+            "--verify-backup" => rustbird::backup::verify(&folder)?,
+            _ => {
+                let dest = profile_dir()?;
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .recursive(true)
+                    .create(dest.parent().ok_or("Ruta de datos incorrecta")?)?;
+                rustbird::backup::restore(&folder, &dest)?
+            }
+        };
+        println!("Operación completada · {n} buzones");
         return Ok(());
     }
     let path = if demo {

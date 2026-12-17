@@ -1,9 +1,16 @@
 # Rustbird para Ubuntu
 
-Rustbird 0.5.0 es un cliente de correo experimental con núcleo en Rust y una
+Rustbird 1.0.0 es un cliente de correo para Ubuntu con núcleo en Rust y una
 interfaz de escritorio Qt Widgets en C++. Al abrirlo se usa un perfil persistente.
 Puedes importar correo local, conectar varias cuentas y trabajar con adjuntos,
 contactos, calendarios, tareas y fuentes RSS o Atom.
+
+La 1.0 añade la detección automática de [carpetas IMAP](#sincronización-imap),
+[Google Contacts y Google Calendar](#google-contacts-y-google-calendar),
+[recuperación del editor](#redactar-y-enviar), zonas horarias y
+[copias verificables de los buzones](#copias-de-seguridad). Las conexiones
+con Google Contacts y Calendar son experimentales y requieren configurar un
+cliente OAuth de escritorio.
 
 **La paridad con Betterbird y Thunderbird sigue pendiente.** Consulta la
 [matriz de funciones y límites](docs/PARIDAD.md) antes de migrar una cuenta.
@@ -32,7 +39,7 @@ Elige una sola modalidad. Para instalar en todo el equipo con APT, desde la raí
 del repositorio y con el paquete ya compilado para Ubuntu amd64, ejecuta
 
 ~~~sh
-sudo apt install ./dist/rustbird_0.5.0_amd64.deb
+sudo apt install ./dist/rustbird_1.0.0_amd64.deb
 ~~~
 
 Si las bibliotecas ya están instaladas, puedes instalar solo para tu usuario
@@ -55,7 +62,7 @@ como opción para enlaces mailto sin cambiar el cliente predeterminado.
    los servidores sugeridos antes de identificarte. También puedes escribir
    los servidores y puertos a mano. Se usa tu dirección completa como usuario.
 2. Elige el método de acceso. Para iniciar sesión en el navegador sigue la
-   [guía de OAuth2](#autorizar-google-y-microsoft). Yahoo usa una contraseña
+   [guía de OAuth2](#autorizar-el-correo-de-google-y-microsoft). Yahoo usa una contraseña
    de aplicación. En Gmail también puedes usarla si tu cuenta
    [permite generarla](https://support.google.com/accounts/answer/185833?hl=es).
    El modo manual XOAUTH2 admite un token sin el prefijo Bearer durante la sesión.
@@ -66,8 +73,9 @@ como opción para enlaces mailto sin cambiar el cliente predeterminado.
    identificarte para la sesión. Las credenciales temporales se descartan al
    salir o cambiar de cuenta. **Menú → Olvidar credenciales** elimina la entrada
    local y cierra la sesión. Para revocar el permiso web usa el panel del proveedor.
-4. Pulsa **F5** para recibir. Las operaciones que modifican el servidor se
-   explican en [Sincronización IMAP](#sincronización-imap).
+4. Con una sesión IMAP activa, Rustbird busca las carpetas al guardar la
+   cuenta. Aparecen en **Carpetas → IMAP**. Pulsa **F5** en Recibidos para
+   descargar el correo de entrada.
 
 ### Autorizar el correo de Google y Microsoft
 
@@ -104,8 +112,8 @@ de renovación.
   orden cronológico hasta que elijas otro orden.
 * **Recibir** descarga hasta 50 mensajes de una vez. La primera consulta trae
   los más recientes. Usa **Recibir mensajes anteriores** para retroceder.
-  **Carpetas del servidor IMAP** descubre buzones. Elige uno y pulsa **F5**
-  para descargarlo. En otras carpetas F5 consulta la bandeja de entrada.
+  En una carpeta del servidor **F5** actualiza esa carpeta. En una carpeta
+  local consulta la bandeja de entrada.
 * **Bandeja unificada** reúne los mensajes de Recibidos ya descargados de
   todas las cuentas. Permite buscar por contenido, usar filtros, avanzar por
   páginas y abrir el mensaje en su cuenta. **Recibir de todas** consulta la
@@ -113,6 +121,20 @@ de renovación.
   Cada buzón conserva su propia base de datos.
 
 ### Sincronización IMAP
+
+* **Carpetas → IMAP** agrupa las carpetas del servidor. La bandeja de
+  entrada aparece arriba en **Recibidos**. Si ya tenías una cuenta guardada
+  sin carpetas, al volver a abrirla Rustbird usa la sesión del llavero para
+  pedir la lista. Esta consulta funciona con la recepción manual y solo
+  solicita los nombres. Al abrir una carpeta IMAP sin mensajes locales se
+  descarga la primera página en modo de lectura.
+* Si falta el panel, pulsa **F9**. Si falta la lista, pulsa **Cargar carpetas
+  IMAP** e identifícate si se solicita. Para actualizar una lista existente
+  usa el icono de recarga junto a **Carpetas** o **Menú → Carpetas del
+  servidor IMAP**. Las carpetas locales se conservan aunque el servidor
+  deje de anunciarlas.
+
+![Carpetas IMAP y subcarpetas en una cuenta ficticia](docs/carpetas-imap.png)
 
 * En **Menú → Opciones de correo**, activa **Recibir al instante con IMAP IDLE**
   para comprobar Recibidos mientras Rustbird está abierto.
@@ -185,6 +207,14 @@ las raíces del sistema. POP3 requiere UIDL y deja el correo en el servidor.
    requiere volver a enviar. Cco solo se conserva en la copia local y puede
    aparecer si exportas su EML.
 
+El editor guarda una copia local de recuperación cada cinco segundos si hay
+cambios. Si se cierra de forma inesperada, al volver a abrir la cuenta puedes
+revisar, aplazar o descartar la copia. La revisión permite guardar el mensaje
+como borrador. Para enviarlo, vuelve a abrirlo y confírmalo. Los adjuntos que
+ya formaban parte del borrador se recuperan si sigue disponible el original.
+Vuelve a añadir los adjuntos nuevos o reenviados. Las rutas de los archivos
+externos quedan fuera de la copia.
+
 ## Uso diario
 
 | Acción | Control |
@@ -245,11 +275,16 @@ revierte su archivo durante la importación. La descarga de correo cuenta los
 omitidos. El límite de adjuntos al redactar es de 24 MiB antes de codificar,
 sujeto también al límite del mensaje completo.
 
-* **Libreta de direcciones** importa y exporta vCard UTF-8. Cada dirección
-  tiene una ficha. También puedes añadir al remitente desde el lector.
+* **Libreta de direcciones** admite varias direcciones por ficha y contactos
+  con solo teléfono. Puedes elegir con qué dirección redactar y añadir al
+  remitente desde el lector. La exportación vCard conserva las direcciones
+  de cada ficha juntas. La importación manual de archivos conserva el
+  comportamiento anterior y crea una ficha por dirección.
 * **Calendario** y **Tareas** permiten importar y exportar archivos ICS. En
   el calendario puedes crear series diarias, semanales, mensuales y anuales,
-  con intervalo, número de repeticiones o fecha límite. Al editar o borrar
+  con intervalo, número de repeticiones o fecha límite. Para que la hora local
+  siga siendo la misma al cambiar al horario de verano, elige una zona como
+  **Europe/Madrid**. Al editar o borrar
   una serie cambian todas sus apariciones. Los avisos de eventos se pueden
   programar hasta una semana antes y requieren que Rustbird siga abierto con
   la cuenta activa. Las tareas son individuales y carecen de avisos.
@@ -257,19 +292,61 @@ sujeto también al límite del mensaje completo.
   y leer entradas de texto bajo Fuentes. Límite de 2 MiB, 500 entradas y
   15 segundos por solicitud. Cancelar la suscripción conserva los artículos.
 
-### Sincronizar la libreta y el calendario
+### Google Contacts y Google Calendar
 
-Cada cuenta admite una libreta CardDAV y una colección CalDAV a la vez.
-La sincronización es manual. Empieza con una colección de prueba y conserva
-una copia de tus datos. La versión 0.5.0 se ha verificado con un servidor
-HTTPS local y datos ficticios. El acceso a Google Contacts y Google Calendar
-queda para una [fase posterior](docs/PARIDAD.md#prioridades-de-sincronización).
+La sincronización es manual. Empieza con un perfil y una cuenta de prueba.
+En cada revisión se consulta la lista completa del servicio elegido. Se admite
+un máximo de 10.000 elementos y 64 MiB por listado, con páginas de hasta 8 MiB.
+
+1. En un proyecto de Google Cloud habilita la API de People para los contactos
+   o la API de Google Calendar para los calendarios. Configura el consentimiento,
+   da de alta los usuarios de prueba que correspondan y crea las
+   [credenciales OAuth de aplicación de escritorio](https://developers.google.com/identity/protocols/oauth2/native-app).
+   El paquete no incluye credenciales de Google.
+2. En la cuenta local de destino abre **Menú → Google → Google Contacts** o
+   **Google Calendar**. Introduce el ID y el secreto del cliente de escritorio
+   si figura en las credenciales. Inicia sesión en el navegador. Cada servicio
+   pide permisos por separado. Acceder a Gmail no activa la sincronización.
+3. Comprueba el correo de la cuenta vinculada. En Google Calendar elige un
+   calendario. Los de solo lectura admiten descarga. Los elementos de otras
+   colecciones se excluyen de las altas locales. Revisa los cambios antes de
+   aplicarlos. Las fichas y los eventos descargados se ven en la libreta y la
+   agenda de la cuenta local.
+4. Si marcas **Guardar autorización en el llavero de Ubuntu**, Rustbird
+   usará el permiso de renovación en la siguiente sincronización. Para cambiar
+   de cuenta, desmarca la autorización anterior. **Desvincular** quita el acceso
+   guardado localmente y conserva los datos y vínculos. Puedes retirar el
+   permiso en la configuración de tu cuenta de Google.
+
+**Alcance de los conectores**
+
+* Google Contacts usa la [API de People](https://developers.google.com/people/api/rest/v1/people.connections/list)
+  para leer fichas, crear contactos y enviar los campos modificados con
+  [control de versión](https://developers.google.com/people/api/rest/v1/people/updateContact).
+  Los borrados locales no se propagan a Google Contacts. El editor maneja un
+  nombre completo, los correos, un teléfono, una empresa y notas. Cambiar el
+  nombre en Rustbird lo envía como un único nombre sin separar apellidos.
+* Google Calendar consulta la [lista de calendarios](https://developers.google.com/workspace/calendar/api/v3/reference/calendarList/list)
+  y usa [escrituras condicionales](https://developers.google.com/workspace/calendar/api/guides/version-resources)
+  para modificar y borrar eventos. Se admiten eventos básicos, series simples,
+  zonas IANA y un aviso emergente. Se omiten invitaciones con asistentes,
+  series con excepciones y eventos especiales o bloqueados. Los avisos que
+  dependen de la configuración predeterminada del servidor siguen allí.
+  Los eventos con hora necesitan una zona o UTC para enviarse. Las tareas
+  quedan fuera de este conector.
+
+### Sincronizar la libreta y el calendario del proveedor de correo
+
+Cada cuenta admite una libreta CardDAV y una colección CalDAV configuradas
+a la vez. La sincronización es manual y requiere un servicio DAV habilitado
+por el proveedor. Antes de empezar, conserva una copia de tus datos.
 
 1. Elige la cuenta y abre **Menú → Contactos CardDAV** o **Menú → Calendario
-   CalDAV**. Introduce la URL HTTPS final de la colección, el usuario y la
-   contraseña de aplicación que indique tu proveedor. Se admite autenticación
-   HTTP Basic sobre TLS, sin redirecciones ni descubrimiento automático.
-   Puedes guardar la contraseña en el llavero de Ubuntu.
+   CalDAV**. Introduce la URL HTTPS final, el usuario y la contraseña de
+   aplicación que indique tu proveedor. Si conoces la URL base del servicio,
+   usa **Buscar libretas** o **Buscar calendarios**. La búsqueda sigue enlaces
+   del mismo origen y rechaza redirecciones. Se admite autenticación HTTP Basic
+   sobre TLS. Puedes guardar la contraseña en el llavero de Ubuntu.
 2. Pulsa **Revisar cambios**. Rustbird compara las versiones del servidor con
    las de la última sincronización. Selecciona una fila para comparar sus
    campos y elegir la acción que se aplicará. Inicialmente solo se seleccionan
@@ -286,13 +363,15 @@ queda para una [fase posterior](docs/PARIDAD.md#prioridades-de-sincronización).
 * El servidor debe proporcionar identificadores estables y etiquetas de versión
   fuertes (ETag). Se admiten hasta 10.000 recursos, 8 MiB de listado, 4 MiB por
   recurso y 64 MiB de cambios descargados durante la revisión.
-* CardDAV admite una vCard 3 o 4 con UID y una dirección por recurso. Las altas
+* CardDAV admite una vCard 3 o 4 con UID y correos o teléfono por recurso. Las altas
   con una dirección ya existente y otro UID se omiten. Al modificar una ficha
   se conservan propiedades remotas como fotos y teléfonos secundarios.
 * CalDAV admite un evento o tarea compatible por recurso. Se admiten fechas
-  de día completo y horas UTC o locales sin zona explícita. Se omiten objetos
-  con TZID, VTIMEZONE, DURATION, asistentes, excepciones de serie o propiedades
-  que Rustbird no puede conservar. El recuento final indica los incompatibles.
+  de día completo, horas UTC, horas locales y zonas IANA (TZID). Inicio y fin
+  deben usar la misma zona. Las definiciones VTIMEZONE incrustadas solo se
+  admiten si coinciden con el subconjunto descrito en la [matriz de compatibilidad](docs/PARIDAD.md).
+  Se omiten DURATION, asistentes, excepciones de serie y propiedades que no se
+  puedan conservar. El recuento final indica los incompatibles.
 
 ### Terminal y datos
 
@@ -315,6 +394,35 @@ Al abrir por primera vez una base de la versión 0.1.0, se conserva una copia
 abrir el esquema actualizado. Para hacer una copia completa, cierra Rustbird
 y guarda todo el directorio. Mantén las copias con el mismo cuidado que el correo.
 
+### Copias de seguridad
+
+**Menú → Crear copia de seguridad** crea una carpeta nueva con todos los
+buzones, la agenda, los contactos, los borradores y los ajustes de cuenta.
+La copia contiene datos privados sin cifrar. Guárdala en un disco protegido.
+Cada buzón se copia de forma independiente, incluidos los cambios confirmados
+en SQLite. El llavero y la configuración visual de Qt quedan fuera. Al restaurar
+deberás volver a autorizar las conexiones y activar la recepción automática.
+
+También puedes usar estos comandos. La carpeta de la copia debe ser nueva.
+
+~~~sh
+rustbird --backup "$HOME/Rustbird-copia"
+rustbird --verify-backup "$HOME/Rustbird-copia"
+~~~
+
+**Restauración de prueba**. Cierra Rustbird y elige una carpeta de datos
+nueva. El comando rechaza cualquier perfil existente. En este ejemplo el
+perfil habitual queda intacto.
+
+~~~sh
+XDG_DATA_HOME="$HOME/Rustbird-prueba" rustbird --restore-backup "$HOME/Rustbird-copia"
+XDG_DATA_HOME="$HOME/Rustbird-prueba" rustbird
+~~~
+
+Restaura únicamente copias propias de confianza. Las sumas BLAKE3 permiten detectar
+corrupción accidental. Para identificar el origen de una copia necesitarías
+una firma externa.
+
 ## Compilar y comprobar
 
 Probado en Ubuntu 26.04.1 amd64 con Rust 1.97.1, Qt 5.15.18, SQLite con FTS5
@@ -335,7 +443,7 @@ scripts/bench.sh
 scripts/package.sh
 ~~~
 
-El empaquetado usa dpkg-shlibdeps y genera **dist/rustbird_0.5.0_amd64.deb**.
+El empaquetado usa dpkg-shlibdeps y genera **dist/rustbird_1.0.0_amd64.deb**.
 Los artefactos de dist quedan fuera de Git. La prueba opcional
 **scripts/test-upgrade.sh** usa el paquete 0.1.0 de dist y el binario actual
 para comparar los datos de un perfil temporal antes y después de migrar.
@@ -345,6 +453,15 @@ contra un servidor TLS local. Comprueba dos buzones simultáneos y verifica
 que un tercer perfil sin recepción en segundo plano permanece desconectado.
 También prueba CardDAV y CalDAV sobre HTTPS local, con un certificado efímero,
 credenciales separadas y comprobaciones de versión en las escrituras.
+
+**scripts/check-release.sh** reúne las comprobaciones locales y verifica las
+actualizaciones para los paquetes anteriores disponibles en dist. Para probar
+también un servidor independiente se puede instalar Radicale solo en target.
+
+~~~sh
+python3 -m pip install --target "$PWD/target/dav-server" "radicale==3.9.3"
+RUSTBIRD_RADICALE_PATH="$PWD/target/dav-server" scripts/test-keyring.sh
+~~~
 
 Estas dos pruebas opcionales acceden a servidores públicos. La primera comprueba
 el saludo y TLS de Gmail, Outlook y Yahoo sin iniciar sesión. La segunda consulta
@@ -363,11 +480,11 @@ el arranque del proceso.
 
 | Operación | Tiempo | Pico de memoria residente |
 | --- | ---: | ---: |
-| Importación e indexación | 0,40 s | 27,8 MiB |
+| Importación e indexación | 0,39 s | 28,8 MiB |
 | Consulta por dos términos | < 0,01 s | 25,4 MiB |
-| Apertura y captura PNG con Qt sin pantalla | 0,07 s | 56,4 MiB |
+| Apertura y captura PNG con Qt sin pantalla | 0,07 s | 56,7 MiB |
 
-Ejecutable de 3.795.488 bytes, sin las bibliotecas compartidas del sistema.
+Ejecutable de 4.112.576 bytes, sin las bibliotecas compartidas del sistema.
 La base ocupó 28.274.688 bytes. Estas mediciones no incluyen adjuntos grandes,
 latencia de red ni una comparación directa con Betterbird.
 

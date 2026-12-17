@@ -1,5 +1,6 @@
 //! Manual DAV sync with a preview. Separate bindings for each local mailbox,
 //! service, collection and user. A partial listing can never delete local data.
+pub mod google;
 use crate::{
     Result, agenda,
     contacts::carddav,
@@ -161,8 +162,27 @@ impl Edit {
             ),
         }
     }
-    fn row(&self) -> Value {
-        let (reason, options) = self.options();
+    fn actions(&self, c: &Client<'_>) -> Vec<&'static str> {
+        self.options()
+            .1
+            .iter()
+            .copied()
+            .filter(|action| match *action {
+                "remove-remote" => {
+                    c.settings["readonly"] != true
+                        && !(c.settings["google"] == true && c.kind == Kind::Contacts)
+                }
+                "push" => {
+                    c.settings["readonly"] != true
+                        && !(c.settings["google"] == true && self.change == Change::RemoteGone)
+                }
+                _ => true,
+            })
+            .collect()
+    }
+    fn row(&self, c: &Client<'_>) -> Value {
+        let reason = self.options().0;
+        let options = self.actions(c);
         let (local, local_details) = preview(self.local.as_deref());
         let (remote, mut remote_details) = preview(self.remote.as_deref());
         if self.remote.is_none() && !self.tag.is_empty() {
@@ -265,6 +285,7 @@ fn prepare(store: &Store, c: &mut Client<'_>) -> Result<Plan> {
     let mut local = c.kind.entries(store)?;
     local.retain(|uid, _| !other.contains(uid));
     let mut addresses = HashSet::new();
+    let mut duplicate_addresses = HashSet::new();
     if c.kind == Kind::Contacts {
         for email in crate::contacts::suggestions(store)? {
             addresses.insert(email.to_ascii_lowercase());
@@ -285,6 +306,13 @@ fn prepare(store: &Store, c: &mut Client<'_>) -> Result<Plan> {
             return Err("Listado DAV ambiguo".into());
         }
         let old = previous.remove(&href);
+        if entry["excluded"] == true {
+            if let Some(link) = old {
+                local.remove(&link.uid);
+            }
+            plan.skipped += 1;
+            continue;
+        }
         let remote_changed = old.as_ref().is_none_or(|b| b.tag != tag);
         let (uid, remote) = if !remote_changed {
             (old.as_ref().unwrap().uid.clone(), None)
@@ -326,10 +354,17 @@ fn prepare(store: &Store, c: &mut Client<'_>) -> Result<Plan> {
             && old.is_none()
             && !local.contains_key(&uid)
             && let Some(data) = remote.as_deref()
-            && !addresses.insert(carddav::dav_email(data)?.to_ascii_lowercase())
         {
-            plan.skipped += 1;
-            continue;
+            let emails = carddav::dav_emails(data)?
+                .into_iter()
+                .map(|email| email.to_ascii_lowercase())
+                .collect::<Vec<_>>();
+            if emails.iter().any(|e| addresses.contains(e)) {
+                duplicate_addresses.extend(emails);
+                plan.skipped += 1;
+                continue;
+            }
+            addresses.extend(emails);
         }
         let body = local.remove(&uid);
         let change = match (&old, &body) {
@@ -373,6 +408,21 @@ fn prepare(store: &Store, c: &mut Client<'_>) -> Result<Plan> {
         });
     }
     for (uid, body) in local {
+        if c.kind == Kind::Contacts
+            && !duplicate_addresses.is_empty()
+            && carddav::dav_emails(&body)?
+                .iter()
+                .any(|e| duplicate_addresses.contains(&e.to_ascii_lowercase()))
+        {
+            continue;
+        }
+        if c.settings["readonly"] == true
+            || (c.settings["google"] == true
+                && c.kind == Kind::Calendar
+                && body.contains("\r\nBEGIN:VTODO\r\n"))
+        {
+            continue;
+        }
         let href = format!("{}.{}", hash(&uid), c.kind.extension());
         plan.edits.push(Edit {
             uid,
@@ -465,7 +515,7 @@ impl Edit {
         Ok(field(&v, "body").to_owned())
     }
     fn execute(&self, store: &Store, c: &mut Client<'_>, action: &str) -> Result<()> {
-        if !self.options().1.contains(&action) {
+        if !self.actions(c).contains(&action) {
             return Err("Operación de sincronización no permitida".into());
         }
         self.validate(store, c)?;
@@ -479,7 +529,10 @@ impl Edit {
             }
             "push" => {
                 let local = self.local.as_ref().ok_or("Falta el objeto local")?;
-                let body = if c.kind == Kind::Contacts && !self.tag.is_empty() {
+                let body = if c.kind == Kind::Contacts
+                    && !self.tag.is_empty()
+                    && c.settings["google"] != true
+                {
                     let original = match &self.remote {
                         Some(data) => data.clone(),
                         None => self.fetched(c)?,
@@ -608,13 +661,13 @@ pub fn run(store: &Store, calendar: bool, mut ui: Ui) -> Result<()> {
     review(store, &mut client, plan)
 }
 fn review(store: &Store, c: &mut Client<'_>, plan: Plan) -> Result<()> {
-    let rows = plan.edits.iter().map(Edit::row).collect::<Vec<_>>();
+    let rows = plan.edits.iter().map(|e| e.row(c)).collect::<Vec<_>>();
     let mut done = 0usize;
     let mut errors = Vec::new();
     if !rows.is_empty() {
         let review = (c.ui)(
             "dav-review",
-            json!({"rows":rows,"kind":c.kind.name(),"url":c.settings["url"],"skipped":plan.skipped}),
+            json!({"rows":rows,"kind":c.kind.name(),"url":c.settings["url"],"title":c.settings["title"],"skipped":plan.skipped}),
         );
         let Some(actions) = review["actions"].as_array() else {
             return Ok(());

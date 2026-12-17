@@ -102,6 +102,18 @@ impl Store {
     }
 }
 impl Store {
+    pub fn has_server_folders(&self, server: &str) -> Result<bool> {
+        self.prepare_remote()?;
+        Ok(!self
+            .connection()
+            .query(
+                "SELECT 1 FROM imap_folders WHERE server=? LIMIT 1",
+                &[Text(server)],
+                |_| (),
+            )?
+            .is_empty())
+    }
+
     pub fn server_folders(&self, server: &str) -> Result<Vec<(String, String)>> {
         self.prepare_remote()?;
         self.connection().query(
@@ -117,6 +129,7 @@ impl Store {
 fn separate_imports_and_duplicate_display_names() -> Result<()> {
     let db = Store::open(std::path::Path::new(":memory:"))?;
     let local = db.ensure_folder("IMAP/Personal")?;
+    assert!(!db.has_server_folders("first")?);
     let entries = vec![
         ("A".into(), "Personal".into()),
         ("B".into(), "Personal".into()),
@@ -127,6 +140,8 @@ fn separate_imports_and_duplicate_display_names() -> Result<()> {
         assert_eq!(db.map_folders("first", &entries)?, 2);
     }
     assert!(db.wire_name("first", &local)?.is_none());
+    assert!(db.has_server_folders("first")?);
+    assert!(!db.has_server_folders("second")?);
     let folders = db.folders()?;
     assert_eq!(folders.len(), 3);
     assert_eq!(db.wire_name("first", &folders[1].0)?.unwrap(), "A");

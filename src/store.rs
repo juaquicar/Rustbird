@@ -332,7 +332,55 @@ impl Store {
         };
         Ok((body, files))
     }
+    pub fn editable_draft(&self, id: i64) -> Result<bool> {
+        Ok(!self
+            .0
+            .query(
+                "SELECT id FROM mail WHERE id=? AND folder IN ('drafts','outbox')",
+                &[Int(id)],
+                |_| (),
+            )?
+            .is_empty())
+    }
+
+    pub fn compose_key(slot: u32) -> String {
+        format!("compose-v1-{slot}")
+    }
+
+    pub fn discard_composition(&self, slot: u32) -> Result<()> {
+        self.0.exec(
+            "DELETE FROM settings WHERE key=?",
+            &[Text(&Self::compose_key(slot))],
+        )?;
+        Ok(())
+    }
+
+    pub fn pending_compositions(&self) -> Result<Vec<u32>> {
+        Ok(self
+            .0
+            .query(
+                "SELECT key FROM settings WHERE key GLOB 'compose-v1-*' AND value<>''",
+                &[],
+                |row| row.text(0).strip_prefix("compose-v1-")?.parse().ok(),
+            )?
+            .into_iter()
+            .flatten()
+            .collect())
+    }
+
     pub fn save(&self, raw: &[u8], folder: &str, replace_draft: Option<i64>) -> Result<i64> {
+        self.save_composed(raw, folder, replace_draft, None)
+    }
+
+    /// Retire the recovery copy in the same commit as the durable message,
+    /// before the desktop may transition the draft to an SMTP attempt.
+    pub fn save_composed(
+        &self,
+        raw: &[u8],
+        folder: &str,
+        replace_draft: Option<i64>,
+        slot: Option<u32>,
+    ) -> Result<i64> {
         let m = mail::parse(raw)?;
         self.0.write(|| {
             if let Some(id) = replace_draft
@@ -342,6 +390,9 @@ impl Store {
                 )? == 0
             {
                 return Err("El borrador ha cambiado en otra ventana".into());
+            }
+            if let Some(slot) = slot {
+                self.discard_composition(slot)?;
             }
             self.insert(raw, &m, folder)?
                 .ok_or_else(|| "Mensaje ya guardado".into())

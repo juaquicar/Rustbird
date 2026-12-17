@@ -27,6 +27,8 @@ pub(super) struct Background {
     interval: u64,
     next: Option<Instant>,
     pending: bool,
+    listing: bool,
+    opening: Option<String>,
     all_folders: bool,
     discover: bool,
     folders: VecDeque<String>,
@@ -46,11 +48,30 @@ pub(super) struct Peer {
 
 pub(super) type Peers = BTreeMap<i64, Peer>;
 
+#[derive(Default)]
 struct Check {
     report: String,
     added: bool,
     more: bool,
     folders: Vec<String>,
+}
+
+pub(super) fn list_folders(account: &Account, db: &Store) -> Result<String> {
+    let entries = account.imap_folders()?;
+    let count = db.map_folders(&account.imap, &entries)?;
+    Ok(match count {
+        0 => "El servidor solo ofrece Recibidos o no tiene más carpetas accesibles.".into(),
+        1 => "1 carpeta IMAP disponible. Selecciónala para ver sus mensajes.".into(),
+        _ => format!("{count} carpetas IMAP disponibles. Selecciona una para ver sus mensajes."),
+    })
+}
+
+// Opening a folder is a read-only preview, even if periodic flag sync is enabled.
+fn open_folder(account: &Account, db: &Store, key: &str) -> Result<String> {
+    let wire = db
+        .wire_name(&account.imap, key)?
+        .ok_or("Carpeta IMAP desconocida")?;
+    Ok(account.sync_imap_folder(db, &wire, key, false)?.to_string())
 }
 
 fn check(
@@ -146,6 +167,8 @@ impl Background {
     }
     fn watch(&self) -> bool {
         self.busy()
+            || self.listing
+            || self.opening.is_some()
             || self.enabled()
             || self.retry.is_some()
             || self
@@ -181,6 +204,7 @@ impl Background {
         self.parallel = self.enabled() && !s.slot.is_empty() && db.setting("parallel")? == "1";
         self.alerts = db.setting("alerts")? == "1";
         self.all_folders = self.enabled() && a.uses_imap() && db.setting("all_folders")? == "1";
+        self.listing = a.uses_imap() && !db.has_server_folders(&a.imap)?;
         self.plan(Instant::now());
         if self.parallel && !self.idle {
             self.pending = true;
@@ -277,6 +301,7 @@ impl Background {
         match result {
             Ok(check) => {
                 self.reset();
+                let listed = !check.folders.is_empty();
                 for folder in check.folders {
                     if !self.folders.contains(&folder) {
                         self.folders.push_back(folder);
@@ -298,7 +323,7 @@ impl Background {
                 } else {
                     "Al día".into()
                 };
-                Ok(visible)
+                Ok(visible || listed)
             }
             Err(e) if authentication_rejected(e.as_ref()) => Err(e),
             Err(e) => {
@@ -307,6 +332,8 @@ impl Background {
                     self.pending = true;
                     let seconds = self.delay();
                     self.last = format!("Nuevo intento en {seconds} s · {e}");
+                } else if key == "list" {
+                    self.last = format!("No se pudieron cargar las carpetas IMAP · {e}");
                 } else {
                     self.last = format!("No se pudo comprobar una carpeta · {e}");
                 }
@@ -333,8 +360,9 @@ impl Background {
         self.listen();
         if self.retry.is_some()
             || !may_start
-            || !self.enabled()
-            || (!self.pending && self.folders.is_empty())
+            || (!self.listing
+                && self.opening.is_none()
+                && (!self.enabled() || (!self.pending && self.folders.is_empty())))
         {
             return Ok(visible);
         }
@@ -342,7 +370,13 @@ impl Background {
         if !s.matches(db)? || s.expired() {
             return Err("La sesión de correo ya no es válida".into());
         }
-        let key = if std::mem::take(&mut self.pending) {
+        let opening = self.opening.take();
+        let preview = opening.is_some();
+        let key = if let Some(key) = opening {
+            key
+        } else if std::mem::take(&mut self.listing) {
+            "list".into()
+        } else if std::mem::take(&mut self.pending) {
             "inbox".into()
         } else {
             self.folders.pop_front().unwrap()
@@ -352,12 +386,25 @@ impl Background {
         let account = s.account.clone();
         let path = path.to_owned();
         self.worker = Some(thread::spawn(move || {
-            check(&account, &Store::open(&path)?, &key, false, true, discover)
+            let db = Store::open(&path)?;
+            let report = if key == "list" {
+                list_folders(&account, &db)?
+            } else if preview {
+                open_folder(&account, &db, &key)?
+            } else {
+                return check(&account, &db, &key, false, true, discover);
+            };
+            Ok(Check {
+                report,
+                ..Default::default()
+            })
         }));
         Ok(visible)
     }
     fn description(&self) -> String {
-        let mode = if self.busy() {
+        let mode = if self.current == "list" {
+            "Buscando carpetas IMAP"
+        } else if self.busy() {
             "Recibiendo"
         } else if self.retry.is_some() {
             "Reintentando"
@@ -377,6 +424,31 @@ impl Background {
 }
 
 impl App {
+    pub(super) fn request_listing(&mut self, pending: bool) {
+        self.background.listing = pending && self.interactive && self.background.session.is_some();
+        self.timers();
+    }
+    pub(super) fn preview_folder(&mut self) -> Result<()> {
+        self.background.opening = None;
+        if self.interactive
+            && self.folder.starts_with("local-imap-")
+            && self.db.folder_stats(&self.folder)?.0 == 0
+        {
+            let account = self.account()?;
+            if account.password.is_empty() {
+                status("Pulsa F5 para conectarte y descargar los mensajes de esta carpeta.");
+            } else if account.uses_imap()
+                && self.db.wire_name(&account.imap, &self.folder)?.is_some()
+            {
+                status("Cargando mensajes de la carpeta IMAP…");
+                self.background.opening = Some(self.folder.clone());
+                self.timers();
+                self.background_event()?;
+            }
+        }
+        Ok(())
+    }
+
     fn timers(&self) {
         let watch = self.interactive
             && (self.background.watch() || self.peers.values().any(|p| p.state.watch()));
@@ -499,6 +571,9 @@ impl App {
         }
         if refresh {
             self.refresh(self.selected.as_ref().map(|m| m.id))?;
+        }
+        if !self.background.watch() && !self.peers.values().any(|p| p.state.watch()) {
+            self.timers();
         }
         Ok(())
     }

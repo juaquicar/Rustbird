@@ -179,3 +179,33 @@ static void testDavTransport() {
     QTimer::singleShot(500, [] { button(QApplication::activeModalWidget(), "Cancelar")->click(); });
     assert(run()["cancelled"] == true);
 }
+
+static void testDiscovery() {
+    const QUrl base("https://mail.example.org/dav/");
+    const QByteArray start =
+        "<D:multistatus xmlns:D=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">"
+        "<D:response><D:href>/dav/</D:href><D:propstat><D:prop>"
+        "<D:current-user-principal><D:href>/principal/</D:href></D:current-user-principal>"
+        "<c:calendar-home-set><D:href>/cal/</D:href></c:calendar-home-set>"
+        "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>";
+    const QByteArray child =
+        "<D:response><D:href>/dav/personal/</D:href><D:propstat><D:prop>"
+        "<D:resourcetype><D:collection/><c:calendar/></D:resourcetype><D:displayname>Mi "
+        "agenda</D:displayname>"
+        "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>";
+    const QByteArray end = "</D:multistatus>";
+    const auto reply = dav::discovery(base, false, start + child + end);
+    assert(reply["home"] == "https://mail.example.org/cal/");
+    assert(reply["principal"] == "https://mail.example.org/principal/");
+    assert(reply["collections"].toArray()[0].toObject()["name"] == "Mi agenda");
+    auto cards = start + child + end;
+    cards.replace("caldav", "carddav").replace("calendar", "addressbook");
+    assert(dav::discovery(base, true, cards)["collections"].toArray().size() == 1);
+    assert(dav::discovery(base, false, start + child).contains("error"));
+    assert(dav::discovery(base, false, start + child + child + end).contains("error"));
+    for (QString s : {"//elsewhere/", "https://elsewhere/", "https://mail.example.org:444/a/",
+                      "../abc/", "/dav/%2Fprivate", "http://mail.example.org/dav/"}) {
+        assert(dav::reference(base, s).isEmpty());
+    }
+    assert(dav::discoveryQuery(false).contains("calendar-home-set"));
+}

@@ -11,14 +11,17 @@ fn scripted(cmd: &str, data: Value) -> Value {
                 .unwrap()
                 .parse::<u16>()
                 .unwrap();
-            let url = format!("https://127.0.0.1:{port}/{kind}/");
+            let real = std::env::var_os("RUSTBIRD_RADICALE").is_some();
+            let user = if real { kind } else { "test" };
+            let folder = if real { "book/" } else { "" };
+            let url = format!("https://127.0.0.1:{port}/{kind}/{folder}");
             let password = if data["remember"] == true {
                 assert_eq!(data["url"], url);
                 String::new()
             } else {
                 format!("local-{kind}")
             };
-            json!({"url":url,"user":"test","password":password,"remember":true})
+            json!({"url":url,"user":user,"password":password,"remember":true})
         }
         "dav-review" => {
             let actions = data["rows"]
@@ -94,7 +97,70 @@ fn isolated_dav() -> Result<()> {
     let file = CString::new(std::env::var("SSL_CERT_FILE")?)?;
     // The test certificate is trusted only in this short-lived process.
     assert!(unsafe { rustbird_test_dav_trust(file.as_ptr()) });
-    let result = round_trip();
+    let result = round_trip().and_then(|_| google_keyring(&Store::open(Path::new(":memory:"))?));
     ui("quit", json!({}));
     result
+}
+
+// Fake the remote grant and profile endpoints. Exercise real Secret Service
+// storage, service isolation, renewal, rotation and local disconnect.
+fn google_keyring(store: &Store) -> Result<()> {
+    for calendar in [false, true] {
+        for expected in [None, Some("refresh1"), Some("refresh2")] {
+            NEXT.with(|slot| slot.set(expected));
+            dav::google::run(store, calendar, google_fixture)?;
+        }
+    }
+    for calendar in [false, true] {
+        dav::google::run(store, calendar, |cmd, v| match cmd {
+            "google-settings" => {
+                assert_eq!(v["saved"], true);
+                json!({"forget":true})
+            }
+            "keyring" => ui(cmd, v),
+            _ => panic!("Disconnect made an unexpected request"),
+        })?;
+    }
+    for key in ["google-calendar-slot", "google-contacts-slot"] {
+        assert!(store.setting(key)?.is_empty());
+    }
+    Ok(())
+}
+thread_local! {
+    static NEXT:std::cell::Cell<Option<&'static str>>=const{std::cell::Cell::new(None)};
+}
+fn google_fixture(cmd: &str, q: Value) -> Value {
+    let expected = NEXT.with(|cell| cell.get());
+    match cmd {
+        "google-settings" => {
+            assert_eq!(q["saved"], expected.is_some());
+            json!({"client_id":"test-app","client_secret":if expected.is_some(){""}else{"local-only"},"remember":true,"reuse":expected.is_some()})
+        }
+        "oauth" => {
+            assert_eq!(q["client_secret"], "local-only");
+            assert_eq!(q["refresh"].as_str(), expected);
+            json!({"access":"preview","refresh":if expected.is_some(){"refresh2"}else{"refresh1"}})
+        }
+        "keyring" => ui(cmd, q),
+        "google-request" => {
+            let url = text(&q, "url");
+            assert_eq!(q["method"], "GET");
+            let result = if url.contains("userinfo") {
+                json!({"sub":"preview","email":"a@example.org","email_verified":true})
+            } else if url.contains("calendarList") {
+                json!({"items":[{"id":"primary","accessRole":"reader"}]})
+            } else if url.contains("connections") {
+                json!({"connections":[]})
+            } else {
+                json!({"items":[]})
+            };
+            json!({"status":200,"data":result})
+        }
+        "google-calendars" => json!({"id":"primary"}),
+        "dav-result" => {
+            assert_eq!(q["errors"], json!([]));
+            Value::Null
+        }
+        _ => panic!("Unexpected Google fixture command {cmd}"),
+    }
 }

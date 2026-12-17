@@ -8,6 +8,15 @@ struct Provider {
 };
 
 static Provider provider(const QString &name) {
+    if (name == "google-contacts" || name == "google-calendar") {
+        auto google = provider("google");
+        google.scope = "openid https://www.googleapis.com/auth/userinfo.email ";
+        google.scope += name == "google-contacts"
+                            ? "https://www.googleapis.com/auth/contacts"
+                            : "https://www.googleapis.com/auth/calendar.calendarlist.readonly "
+                              "https://www.googleapis.com/auth/calendar.events";
+        return google;
+    }
     if (name == "google")
         return {QUrl("https://accounts.google.com/o/oauth2/v2/auth"),
                 QUrl("https://oauth2.googleapis.com/token"), "https://mail.google.com/"};
@@ -147,14 +156,18 @@ static Obj authorize(QWidget *parent, QUrl url, Form params, bool google, const 
     if (dialog.exec() == QDialog::Rejected)
         return failure;
     if (code.isEmpty())
-        return {{"error", "El proveedor no autorizó el acceso al correo."}};
+        return {{"error", "El proveedor no autorizó el acceso."}};
     return {{"code", code}, {"redirect_uri", redirect}, {"code_verifier", verifier}};
 }
 
 static bool mailScopes(const QStringList &granted, const QString &requested) {
     for (const auto &scope : requested.split(' ')) {
-        if (scope == "offline_access" || granted.contains(scope))
+        if (scope == "offline_access" || granted.contains(scope) ||
+            (scope == "https://www.googleapis.com/auth/userinfo.email" &&
+             granted.contains("email")))
             continue;
+        if (!scope.startsWith("https://outlook.office.com/"))
+            return false;
         // Entra can report the delegated permission with a different
         // Exchange resource alias, or without the resource URI.
         const auto permission = scope.section('/', -1);
@@ -209,7 +222,7 @@ static Obj exchange(const Provider &service, const Form &form) {
         data["token_type"].toString().compare("Bearer", Qt::CaseInsensitive) != 0)
         return {{"error", "La respuesta del servicio de autorización no es válida."}};
     if (data.contains("scope") && !mailScopes(data["scope"].toString().split(' '), service.scope))
-        return {{"error", "Faltan permisos de correo. Vuelve a iniciar sesión."}};
+        return {{"error", "Faltan permisos para este servicio. Vuelve a iniciar sesión."}};
     return {{"access", access}, {"refresh", refresh}, {"expires_in", seconds}};
 }
 
@@ -219,7 +232,7 @@ static Obj run(QWidget *parent, const Obj &o, const Provider &service, const Bro
     const auto client = o["client_id"].toString().trimmed();
     if (!validToken(client))
         return {{"error", "Introduce el ID de cliente de la aplicación de escritorio."}};
-    const bool google = o["provider"] == "google";
+    const bool google = service.authorize.host() == "accounts.google.com";
     Form form{{"client_id", client}};
     if (google && !o["client_secret"].toString().isEmpty())
         form["client_secret"] = o["client_secret"].toString();

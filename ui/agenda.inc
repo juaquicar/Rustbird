@@ -1,13 +1,121 @@
 // The desktop adapter includes this inside its anonymous namespace.
 static const QString agendaTimeFormat = "yyyyMMdd'T'HHmmss";
 
-static QDateTime agendaTime(QString value) {
+// Do not change the process TZ. Sync may validate a remote item off the UI
+// thread, and the same zone rules must be used for reminders and rendering.
+static QDateTime agendaZoned(QDate date, QTime time, const QTimeZone &zone) {
+    if (!zone.isValid())
+        return {};
+    QDateTime at(date, time, zone);
+    if (!at.isValid() || at.date() != date || at.time() != time)
+        return {}; // Skipped hour at a spring transition.
+    // RFC 5545 uses the earlier instant when a clock reading occurs twice.
+    const int overlap = at.addSecs(-86400).offsetFromUtc() - at.offsetFromUtc();
+    if (overlap > 0) {
+        const auto earlier = at.addSecs(-overlap);
+        if (earlier.date() == date && earlier.time() == time)
+            return earlier;
+    }
+    return at;
+}
+
+static const QList<QByteArray> &agendaZones() {
+    static const auto ids = [] {
+        QList<QByteArray> result;
+        for (auto id : QTimeZone::availableTimeZoneIds())
+            if (!id.contains(':')) // Exclude synthetic Qt offsets such as UTC+03:30.
+                result.append(id);
+        return result;
+    }();
+    return ids;
+}
+
+extern "C" int rustbird_agenda_offset(const char *id, qint64 wallSeconds) {
+    const QByteArray name(id);
+    if (!agendaZones().contains(name))
+        return std::numeric_limits<int>::min();
+    const auto wall = QDateTime::fromSecsSinceEpoch(wallSeconds, Qt::UTC);
+    const auto at = agendaZoned(wall.date(), wall.time(), QTimeZone(name));
+    return at.isValid() ? at.offsetFromUtc() : std::numeric_limits<int>::min();
+}
+
+// Recognise the common Google VTIMEZONE form with two yearly Sunday rules
+// anchored in 1970. Both observances must describe the installed IANA rules
+// throughout the modern period, including months with five Sundays.
+static QByteArray agendaObservance(const QTimeZone &zone, QTimeZone::OffsetData change) {
+    auto before = zone.offsetFromUtc(change.atUtc.addSecs(-1));
+    const auto wall = change.atUtc.addSecs(before);
+    auto date = wall.date();
+    if (date.dayOfWeek() != Qt::Sunday || before % 60 || change.offsetFromUtc % 60)
+        return {};
+    const int week = date.addDays(7).month() != date.month() ? -1 : (date.day() - 1) / 7 + 1;
+    auto seed = QDate(1970, date.month(), 1);
+    seed = seed.addDays((7 - seed.dayOfWeek()) % 7);
+    if (week < 0) {
+        while (seed.addDays(7).month() == seed.month())
+            seed = seed.addDays(7);
+    } else {
+        seed = seed.addDays(7 * (week - 1));
+    }
+    auto offset = [](int seconds) {
+        const auto minutes = qAbs(seconds) / 60;
+        return QByteArray(seconds < 0 ? "-" : "+") +
+               QByteArray::number(minutes / 60 * 100 + minutes % 60).rightJustified(4, '0');
+    };
+    const QByteArray kind = change.daylightTimeOffset ? "DAYLIGHT" : "STANDARD";
+    return "BEGIN:" + kind + "\nTZOFFSETFROM:" + offset(before) +
+           "\nTZOFFSETTO:" + offset(change.offsetFromUtc) +
+           "\nTZNAME:" + change.abbreviation.toUtf8() +
+           "\nDTSTART:" + seed.toString("yyyyMMdd").toUtf8() + wall.toString("'T'HHmmss").toUtf8() +
+           "\nRRULE:FREQ=YEARLY;BYMONTH=" + QByteArray::number(date.month()) +
+           ";BYDAY=" + QByteArray::number(week) + "SU\nEND:" + kind + "\n";
+}
+
+static QList<QByteArray> agendaDefinitions(const QByteArray &name) {
+    const QTimeZone zone(name);
+    const auto changes = zone.transitions(QDateTime(QDate(2008, 1, 1), QTime(0, 0), Qt::UTC),
+                                          QDateTime(QDate(2037, 1, 1), QTime(0, 0), Qt::UTC));
+    if (changes.size() != 2 * (2037 - 2008))
+        return {};
+    QByteArray daylight, standard;
+    for (const auto &change : changes) {
+        auto &part = change.daylightTimeOffset ? daylight : standard;
+        auto rule = agendaObservance(zone, change);
+        if (rule.isEmpty() || (!part.isEmpty() && rule != part))
+            return {};
+        part = rule;
+    }
+    if (daylight.isEmpty() || standard.isEmpty())
+        return {};
+    auto header = "BEGIN:VTIMEZONE\nTZID:" + name + "\n";
+    QList<QByteArray> result;
+    for (int i = 0; i < 2; ++i) {
+        result << header + daylight + standard + "END:VTIMEZONE"
+               << header + standard + daylight + "END:VTIMEZONE";
+        header += "X-LIC-LOCATION:" + name + "\n";
+    }
+    return result;
+}
+
+extern "C" bool rustbird_agenda_definition(const char *id, const char *body) {
+    const QByteArray name(id);
+    if (!agendaZones().contains(name))
+        return false;
+    // Once per installed zone, even when importing thousands of events.
+    static thread_local QHash<QByteArray, QList<QByteArray>> definitions;
+    if (!definitions.contains(name))
+        definitions.insert(name, agendaDefinitions(name));
+    return definitions[name].contains(body);
+}
+
+static QDateTime agendaTime(QString value, QString zone = {}) {
     if (value.size() == 8)
         return QDate::fromString(value, "yyyyMMdd").startOfDay();
-    QDateTime dt(QDate::fromString(value.left(8), "yyyyMMdd"),
-                 QTime::fromString(value.mid(9, 6), "HHmmss"),
-                 value.endsWith('Z') ? Qt::UTC : Qt::LocalTime);
-    return dt.toLocalTime();
+    auto date = QDate::fromString(value.left(8), "yyyyMMdd");
+    auto time = QTime::fromString(value.mid(9, 6), "HHmmss");
+    if (!zone.isEmpty())
+        return agendaZoned(date, time, QTimeZone(zone.toUtf8())).toLocalTime();
+    return QDateTime(date, time, value.endsWith('Z') ? Qt::UTC : Qt::LocalTime).toLocalTime();
 }
 
 static QString agendaStamp(QDateTime dt, bool day) {
@@ -37,14 +145,19 @@ struct AgendaRule {
 using AgendaSpan = QPair<QDateTime, QDateTime>;
 static QVector<AgendaSpan> agendaOccurrences(const Obj &item, QDate first, QDate last) {
     auto raw = str(item, "start");
-    auto start = agendaTime(raw), end = agendaTime(str(item, "end"));
+    const auto id = str(item, "tzid");
+    auto start = agendaTime(raw, id), end = agendaTime(str(item, "end"), id);
     AgendaRule rule(str(item, "rrule"));
     if (rule.frequency.isEmpty())
         return {{start, end}};
     if (!start.isValid() || !end.isValid())
         return {};
     bool day = raw.size() == 8;
-    if (raw.endsWith('Z')) {
+    const QTimeZone zone(id.toUtf8());
+    if (!id.isEmpty()) {
+        start = start.toTimeZone(zone);
+        end = end.toTimeZone(zone);
+    } else if (raw.endsWith('Z')) {
         start = start.toUTC();
         end = end.toUTC();
     }
@@ -63,7 +176,7 @@ static QVector<AgendaSpan> agendaOccurrences(const Obj &item, QDate first, QDate
     int index = qMax(0, distance / step);
     // Invalid month days and nonexistent local times are skipped, not counted.
     // COUNT is bounded by the parser. Open-ended series jump directly to the view.
-    if (rule.count && ((months && anchor.day() > 28) || start.timeSpec() == Qt::LocalTime))
+    if (rule.count && ((months && anchor.day() > 28) || start.timeSpec() != Qt::UTC))
         index = 0;
     QVector<AgendaSpan> result;
     for (int ordinal = index; !rule.count || ordinal < rule.count; ++index) {
@@ -72,7 +185,9 @@ static QVector<AgendaSpan> agendaOccurrences(const Obj &item, QDate first, QDate
             break;
         if (months && d.day() != anchor.day())
             continue;
-        auto at = day ? d.startOfDay() : QDateTime(d, start.time(), start.timeSpec());
+        auto at = day             ? d.startOfDay()
+                  : !id.isEmpty() ? agendaZoned(d, start.time(), zone)
+                                  : QDateTime(d, start.time(), start.timeSpec());
         if (!at.isValid())
             continue;
         if (limit.isValid() && at > limit)
@@ -147,15 +262,50 @@ static Obj agendaEdit(QWidget *parent, Obj item, bool task, QDate date) {
     location.setMaxLength(4096);
     col->addWidget(&title);
     col->addWidget(&location);
-    QDateTime start = agendaTime(str(item, "start")), end = agendaTime(str(item, "end"));
+    // QDateTimeEdit defaults to the computer's zone. UTC here is a neutral
+    // carrier for wall fields, including hours missing only in the host zone.
+    auto wallTime = [](QString value) {
+        return QDateTime(QDate::fromString(value.left(8), "yyyyMMdd"),
+                         value.size() == 8 ? QTime(0, 0)
+                                           : QTime::fromString(value.mid(9, 6), "HHmmss"),
+                         Qt::UTC);
+    };
+    QDateTime start = wallTime(str(item, "start")), end = wallTime(str(item, "end"));
     bool hasStart = start.isValid(), hasEnd = end.isValid();
     if (!hasStart)
-        start = QDateTime(date, QTime(9, 0));
+        start = QDateTime(date, QTime(9, 0), Qt::UTC);
     if (!hasEnd)
         end = start.addSecs(3600);
     else if (!task && day)
         end = end.addDays(-1);
-    QDateTimeEdit from(start), until(end);
+    QDateTimeEdit from, until;
+    from.setTimeSpec(Qt::UTC);
+    until.setTimeSpec(Qt::UTC);
+    from.setDateTime(start);
+    until.setDateTime(end);
+    QComboBox zone;
+    zone.setAccessibleName("Zona horaria");
+    zone.setToolTip("Las horas de inicio y fin se expresan en esta zona. "
+                    "La agenda muestra cada cita en la hora local del equipo.");
+    zone.setEditable(true);
+    zone.setInsertPolicy(QComboBox::NoInsert);
+    zone.setMaxVisibleItems(12);
+    zone.setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    zone.addItem("Hora local flotante", "");
+    zone.addItem("UTC (hora universal)", "Z");
+    for (const auto &name : agendaZones()) {
+        auto id = QString::fromUtf8(name);
+        zone.addItem(id, id);
+    }
+    zone.completer()->setFilterMode(Qt::MatchContains);
+    auto initialZone = str(item, "tzid");
+    if (fresh || day)
+        initialZone = QString::fromUtf8(QTimeZone::systemTimeZoneId());
+    else if (str(item, "start").endsWith('Z') || str(item, "end").endsWith('Z'))
+        initialZone = "Z";
+    if (!fresh && !day && zone.findData(initialZone) < 0)
+        zone.addItem(initialZone, initialZone);
+    zone.setCurrentIndex(qMax(0, zone.findData(initialZone)));
     QCheckBox startCheck("Inicio"), endCheck("Vencimiento"), allDay("Todo el día"),
         completed("Completada");
     auto grid = new QFormLayout;
@@ -176,6 +326,7 @@ static Obj agendaEdit(QWidget *parent, Obj item, bool task, QDate date) {
         grid->addRow("Inicio", &from);
         grid->addRow("Fin", &until);
     }
+    grid->addRow("Zona horaria", &zone);
     auto checks = boxLayout<Row>(nullptr, 0, 0, 18);
     allDay.setChecked(day);
     checks->addWidget(&allDay);
@@ -188,6 +339,7 @@ static Obj agendaEdit(QWidget *parent, Obj item, bool task, QDate date) {
         from.setEnabled(!task || startCheck.isChecked());
         until.setEnabled(!task || endCheck.isChecked());
         allDay.setEnabled(from.isEnabled() || until.isEnabled());
+        zone.setEnabled(allDay.isEnabled() && !allDay.isChecked());
         for (auto field : {&from, &until})
             field->setDisplayFormat(allDay.isChecked() ? "dd/MM/yyyy" : "dd/MM/yyyy   HH:mm");
     };
@@ -213,6 +365,9 @@ static Obj agendaEdit(QWidget *parent, Obj item, bool task, QDate date) {
     QComboBox frequency, stop, reminder;
     QSpinBox interval, count;
     QDateEdit limit;
+    auto originalLimit = wallTime(rule.until);
+    if (rule.until.endsWith('Z') && !str(item, "tzid").isEmpty())
+        originalLimit = originalLimit.toTimeZone(QTimeZone(initialZone.toUtf8()));
     if (!task) {
         frequency.setAccessibleName("Repetición");
         frequency.addItem("Sin repetición", "");
@@ -240,8 +395,7 @@ static Obj agendaEdit(QWidget *parent, Obj item, bool task, QDate date) {
         limit.setLocale(QLocale("es_ES"));
         limit.setDisplayFormat("dd/MM/yyyy");
         limit.setCalendarPopup(true);
-        limit.setDate(rule.until.isEmpty() ? start.date().addMonths(1)
-                                           : agendaTime(rule.until).date());
+        limit.setDate(rule.until.isEmpty() ? start.date().addMonths(1) : originalLimit.date());
         auto ends = boxLayout<Row>(nullptr, 0, 0, 6);
         ends->addWidget(&stop, 1);
         ends->addWidget(&limit, 1);
@@ -293,16 +447,28 @@ static Obj agendaEdit(QWidget *parent, Obj item, bool task, QDate date) {
     col->addLayout(actions);
     QObject::connect(cancel, &QPushButton::clicked, &d, &QDialog::reject);
     QObject::connect(save, &QPushButton::clicked, &d, [&] {
-        // Newly created series use wall-clock time, preserving the local hour
-        // through DST. Imported UTC series remain anchored to UTC.
         const bool recurring = !task && frequency.currentIndex() > 0;
-        auto oldTime = str(item, "start").isEmpty() ? str(item, "end") : str(item, "start");
-        const bool floating =
-            oldTime.size() == 15 || (recurring && (original.isEmpty() || oldTime.size() == 8));
+        const int chosen = zone.findText(zone.currentText(), Qt::MatchFixedString);
+        if (zone.isEnabled() && chosen < 0) {
+            QMessageBox::warning(&d, "Agenda", "Elige una zona horaria de la lista.");
+            zone.setFocus();
+            return;
+        }
+        const QString mode = zone.isEnabled() ? zone.itemData(chosen).toString() : QString();
+        const QString tzid = mode == "Z" ? QString() : mode;
+        const QTimeZone selected(tzid.toUtf8());
         auto stamp = [&](QDateTime dt) {
-            return floating && !allDay.isChecked() ? dt.toString(agendaTimeFormat)
-                                                   : agendaStamp(dt, allDay.isChecked());
+            return allDay.isChecked() || mode == "Z" ? agendaStamp(dt, allDay.isChecked())
+                                                     : dt.toString(agendaTimeFormat);
         };
+        auto instant = [&](QDateTime dt) {
+            return tzid.isEmpty() ? dt : agendaZoned(dt.date(), dt.time(), selected);
+        };
+        if ((from.isEnabled() && !instant(from.dateTime()).isValid()) ||
+            (until.isEnabled() && !instant(until.dateTime()).isValid())) {
+            QMessageBox::warning(&d, "Agenda", "La hora no existe en la zona elegida.");
+            return;
+        }
         auto first = from.isEnabled() ? stamp(from.dateTime()) : QString();
         auto lastDate = until.dateTime();
         if (!task && allDay.isChecked())
@@ -335,11 +501,13 @@ static Obj agendaEdit(QWidget *parent, Obj item, bool task, QDate date) {
             if (interval.value() != 1)
                 rrule += ";INTERVAL=" + QString::number(interval.value());
             if (stop.currentIndex() == 1) {
-                auto cutoff = stamp(QDateTime(limit.date(), QTime(23, 59, 59)));
-                if (rule.until.size() == first.size() &&
-                    limit.date() == agendaTime(rule.until).date())
+                auto boundary = instant(QDateTime(limit.date(), QTime(23, 59, 59), Qt::UTC));
+                auto cutoff = tzid.isEmpty() ? stamp(boundary) : agendaStamp(boundary, false);
+                if (mode == initialZone && cutoff.size() == rule.until.size() &&
+                    limit.date() == originalLimit.date())
                     cutoff = rule.until;
-                if (cutoff < first) {
+                if (cutoff <
+                    (tzid.isEmpty() ? first : agendaStamp(instant(from.dateTime()), false))) {
                     QMessageBox::warning(&d, "Agenda", "La serie termina antes de empezar.");
                     return;
                 }
@@ -357,6 +525,8 @@ static Obj agendaEdit(QWidget *parent, Obj item, bool task, QDate date) {
                 {"notes", notes.toPlainText()},
                 {"start", first},
                 {"end", last},
+                {"tzid", tzid},
+                {"vtimezone", tzid == initialZone ? str(item, "vtimezone") : QString()},
                 {"done", completed.isChecked()},
                 {"priority", priority.currentData().toInt()},
                 {"rrule", rrule},
@@ -398,7 +568,7 @@ class Agenda : public QDialog {
         auto result = agendaEdit(this, item, tasks, calendar->selectedDate());
         if (result.isEmpty())
             return;
-        const auto first = agendaTime(str(result, tasks ? "end" : "start"));
+        const auto first = agendaTime(str(result, tasks ? "end" : "start"), str(result, "tzid"));
         if (first.isValid())
             calendar->setSelectedDate(first.date());
         else
@@ -418,6 +588,8 @@ class Agenda : public QDialog {
         QStringList lines;
         if (!str(item, "rrule").isEmpty())
             lines << "Editar y eliminar afectan a toda la serie.";
+        if (!str(item, "tzid").isEmpty())
+            lines << "Zona horaria del evento · " + str(item, "tzid");
         if (item["reminder"].isDouble()) {
             int m = item["reminder"].toInt();
             lines << (m ? QString("Aviso %1 minutos antes").arg(m) : QString("Aviso al comenzar"));
@@ -472,7 +644,8 @@ class Agenda : public QDialog {
             }
             // All shows each series only once, including series with no visible dates.
             if (view == 3)
-                spans = {{agendaTime(str(item, "start")), agendaTime(str(item, "end"))}};
+                spans = {{agendaTime(str(item, "start"), str(item, "tzid")),
+                          agendaTime(str(item, "end"), str(item, "tzid"))}};
             else if (first < month.addDays(-7) || last > month.addDays(41))
                 spans = agendaOccurrences(item, first, last);
             for (const auto &span : spans) {
@@ -734,8 +907,8 @@ static Obj agendaDialog(QWidget *parent, const Obj &o) {
         if (!QTimeZone::isTimeZoneIdAvailable(zone))
             return {};
         auto local = str(o, "local");
-        QDateTime dt(QDate::fromString(local.left(8), "yyyyMMdd"),
-                     QTime::fromString(local.mid(9), "HHmmss"), QTimeZone(zone));
+        auto dt = agendaZoned(QDate::fromString(local.left(8), "yyyyMMdd"),
+                              QTime::fromString(local.mid(9), "HHmmss"), QTimeZone(zone));
         if (!dt.isValid())
             return {};
         return {{"utc", agendaStamp(dt, false)}};

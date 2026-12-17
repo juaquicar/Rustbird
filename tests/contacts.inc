@@ -1,6 +1,9 @@
 // Included after the test helpers in desktop.cpp. Only synthetic addresses are used.
 static void testContacts() {
-    Obj ana{{"id", 1}, {"name", "Ana Álvarez"}, {"email", "ana@example.org"},
+    Obj ana{{"id", 1},
+            {"name", "Ana Álvarez"},
+            {"email", "ana@example.org"},
+            {"other_emails", QJsonArray{"casa@example.org", "oficina@example.org"}},
             {"notes", "<b>Texto plano</b>"}};
     Obj zoe{{"id", 2}, {"name", "Zoë"}, {"email", "zoe@example.org"}};
     Obj data{{"rows", QJsonArray{ana, zoe}}, {"selected", 1}};
@@ -26,6 +29,18 @@ static void testContacts() {
     Obj result = call("contacts", data);
     assert(result["action"] == "write" && result["id"] == 2);
     QTimer::singleShot(0, [=] {
+        auto d = modal();
+        auto search = d->findChild<QLineEdit *>();
+        auto addresses = d->findChild<QComboBox *>();
+        assert(addresses && addresses->count() == 3);
+        search->setText("oficina@");
+        assert(addresses->currentText() == "oficina@example.org");
+        addresses->setCurrentIndex(1);
+        button(d, "Redactar")->click();
+    });
+    result = call("contacts", data);
+    assert(result["id"] == 1 && result["email"] == "casa@example.org");
+    QTimer::singleShot(0, [=] {
         QTimer::singleShot(0, [=] {
             auto editor = modal();
             auto inputs = editor->findChildren<QLineEdit *>();
@@ -46,6 +61,9 @@ static void testContacts() {
             auto inputs = editor->findChildren<QLineEdit *>();
             assert(inputs[1]->text() == "ana@example.org");
             inputs[0]->setText("Anna");
+            auto others = editor->findChild<QPlainTextEdit *>();
+            assert(others->toPlainText() == "casa@example.org\noficina@example.org");
+            others->setPlainText("  otra@example.org\n\n");
             button(editor, "Guardar contacto")->click();
         });
         button(modal(), "Editar")->click();
@@ -53,6 +71,7 @@ static void testContacts() {
     result = call("contacts", data);
     assert(result["action"] == "save" && result["contact"].toObject()["id"] == 1);
     assert(result["contact"].toObject()["name"] == "Anna");
+    assert(result["contact"].toObject()["other_emails"] == QJsonArray{"otra@example.org"});
     QTimer::singleShot(0, [=] {
         auto d = modal();
         QTimer::singleShot(0, [=] { button(modal(), "Cancelar")->click(); });

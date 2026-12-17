@@ -1,6 +1,6 @@
 //! Shared ICS import/export and the stricter single-resource CalDAV dialect.
 use super::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Qt expands this small subset. Never accept a rule if a field would be lost.
 pub(super) fn validate_rule(rule: &str, start: &str) -> Result<()> {
@@ -68,35 +68,40 @@ fn unescape(value: &str, strict: bool) -> Result<String> {
     Ok(out)
 }
 
-fn datetime(value: &str, params: &str, ui: Option<Ui>) -> Result<String> {
+fn datetime(value: &str, params: &str, item: &mut Entry) -> Result<String> {
     date(value)?;
-    if params.is_empty()
-        || params.eq_ignore_ascii_case(if value.len() == 8 {
-            "VALUE=DATE"
-        } else {
-            "VALUE=DATE-TIME"
-        })
-    {
-        return Ok(value.into());
-    }
-    if let Some(ui) = ui {
-        for param in params.split(';') {
-            if let Some((name, zone)) = param.split_once('=')
-                && name.eq_ignore_ascii_case("TZID")
-                && value.len() == 15
-            {
-                let reply = ui(
-                    "agenda",
-                    json!({"zone":zone.trim_matches('"'), "local":value}),
-                );
-                let stamp = text(&reply, "utc");
-                if utc(stamp) {
-                    return Ok(stamp.into());
-                }
+    let mut zone = None;
+    let mut typed = false;
+    for param in params.split(';').filter(|_| !params.is_empty()) {
+        let (key, val) = param.split_once('=').ok_or("Parámetro de fecha inválido")?;
+        if key.eq_ignore_ascii_case("TZID") && value.len() == 15 && zone.is_none() {
+            let name = val
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or(val);
+            if name.is_empty() {
+                return Err("TZID vacío".into());
             }
+            zone = Some(name);
+        } else if key.eq_ignore_ascii_case("VALUE")
+            && !typed
+            && val.eq_ignore_ascii_case(if value.len() == 8 {
+                "DATE"
+            } else {
+                "DATE-TIME"
+            })
+        {
+            typed = true;
+        } else {
+            return Err("Parámetros de fecha o zona horaria no compatibles".into());
         }
     }
-    Err("Parámetros de fecha o zona horaria no compatibles".into())
+    let zone = zone.unwrap_or_default();
+    if (!item.start.is_empty() || !item.end.is_empty()) && item.tzid != zone {
+        return Err("El inicio y el fin deben usar la misma zona horaria".into());
+    }
+    item.tzid = zone.into();
+    Ok(value.into())
 }
 
 // Only relative DISPLAY alerts. No program, network or audio actions.
@@ -129,26 +134,23 @@ fn alarm(lines: &[&str], strict: bool) -> Result<(i64, String)> {
     ))
 }
 
-fn component(task: bool, lines: &[&str], alerts: &[&str], ui: Option<Ui>) -> Result<Entry> {
-    let strict = ui.is_none();
+fn component(task: bool, lines: &[&str], alerts: &[&str], strict: bool) -> Result<Entry> {
     let mut item = Entry {
         task,
         ..Entry::default()
     };
     let mut seen = HashSet::new();
-    let mut zoned = false;
     for line in lines {
         let (name, value) = line.split_once(':').ok_or("Propiedad ICS sin valor")?;
         let (key, params) = name.split_once(';').unwrap_or((name, ""));
         let key = key.to_ascii_uppercase();
-        if (strict || key == "RRULE") && !seen.insert(key.clone()) {
+        if (strict || matches!(key.as_str(), "RRULE" | "DTSTART" | "DTEND" | "DUE" | "UID"))
+            && !seen.insert(key.clone())
+        {
             return Err("Propiedad ICS duplicada".into());
         }
-        if !params.is_empty() {
-            if strict && !matches!(key.as_str(), "DTSTART" | "DTEND" | "DUE") {
-                return Err("Parámetros ICS no compatibles".into());
-            }
-            zoned |= params.to_ascii_uppercase().contains("TZID=");
+        if strict && !params.is_empty() && !matches!(key.as_str(), "DTSTART" | "DTEND" | "DUE") {
+            return Err("Parámetros ICS no compatibles".into());
         }
         match key.as_str() {
             "UID" => item.uid = unescape(value, strict)?,
@@ -166,9 +168,9 @@ fn component(task: bool, lines: &[&str], alerts: &[&str], ui: Option<Ui>) -> Res
             }
             "DESCRIPTION" => item.notes = unescape(value, strict)?,
             "PRIORITY" => item.priority = value.parse()?,
-            "DTSTART" => item.start = datetime(value, params, ui)?,
-            "DTEND" if !task => item.end = datetime(value, params, ui)?,
-            "DUE" if task => item.end = datetime(value, params, ui)?,
+            "DTSTART" => item.start = datetime(value, params, &mut item)?,
+            "DTEND" if !task => item.end = datetime(value, params, &mut item)?,
+            "DUE" if task => item.end = datetime(value, params, &mut item)?,
             "DTSTAMP" if utc(value) => item.stamp = value.into(),
             "STATUS" if value.eq_ignore_ascii_case("CANCELLED") => return Err("Cancelado".into()),
             "STATUS" if task => {
@@ -190,9 +192,6 @@ fn component(task: bool, lines: &[&str], alerts: &[&str], ui: Option<Ui>) -> Res
                 }
             }
         }
-    }
-    if !item.rrule.is_empty() && zoned {
-        return Err("Una serie con TZID requiere conservar las reglas de zona horaria".into());
     }
     if !alerts.is_empty() {
         match alarm(alerts, strict) {
@@ -225,8 +224,7 @@ fn component(task: bool, lines: &[&str], alerts: &[&str], ui: Option<Ui>) -> Res
     Ok(item)
 }
 
-fn parse(contents: &str, ui: Option<Ui>) -> Result<(Vec<Entry>, usize)> {
-    let strict = ui.is_none();
+fn parse(contents: &str, strict: bool) -> Result<(Vec<Entry>, usize)> {
     if contents.len() as u64 > MAX_ICS || contents.contains('\0') {
         return Err("Tamaño o contenido ICS no válido".into());
     }
@@ -239,17 +237,43 @@ fn parse(contents: &str, ui: Option<Ui>) -> Result<(Vec<Entry>, usize)> {
         return Err("Salto de línea ICS no válido".into());
     }
     let mut stack = Vec::new();
-    let (mut fields, mut alerts, mut items) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut fields, mut alerts, mut items): (Vec<&str>, Vec<&str>, Vec<Entry>) =
+        (Vec::new(), Vec::new(), Vec::new());
     let mut exceptions = HashSet::new();
+    let mut definitions = HashMap::new();
+    let mut definition = Vec::new();
     let (mut calendars, mut skipped) = (0, 0);
     let mut has_alarm = false;
     let mut headers = HashSet::new();
     for line in unfolded.lines().filter(|l| !l.is_empty()) {
         let (key, value) = line.split_once(':').ok_or("Línea ICS no válida")?;
+        // Collect the entire zone first. A definition can legally follow its
+        // VEVENT. Never let a custom definition silently shadow an IANA name.
+        if !definition.is_empty() {
+            definition.push(line);
+            if key.eq_ignore_ascii_case("END") && value.eq_ignore_ascii_case("VTIMEZONE") {
+                let mut ids = definition.iter().filter_map(|line: &&str| {
+                    let (key, id) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case("TZID").then_some(id)
+                });
+                let id = ids.next().ok_or("VTIMEZONE sin TZID")?;
+                if id.is_empty() || ids.next().is_some() || definitions.contains_key(id) {
+                    return Err("Definición de zona ambigua".into());
+                }
+                let body = definition.join("\n");
+                definitions.insert(id, body);
+                definition.clear();
+            }
+            continue;
+        }
         if key.eq_ignore_ascii_case("BEGIN") {
             match stack.len() {
                 0 if value.eq_ignore_ascii_case("VCALENDAR") => calendars += 1,
                 0 => return Err("Falta VCALENDAR".into()),
+                1 if value.eq_ignore_ascii_case("VTIMEZONE") => {
+                    definition.push(line);
+                    continue;
+                }
                 1 if value.eq_ignore_ascii_case("VTODO")
                     || value.eq_ignore_ascii_case("VEVENT") => {}
                 2 if !has_alarm && value.eq_ignore_ascii_case("VALARM") => has_alarm = true,
@@ -267,7 +291,7 @@ fn parse(contents: &str, ui: Option<Ui>) -> Result<(Vec<Entry>, usize)> {
                     if strict && has_alarm && alerts.is_empty() {
                         return Err("Aviso vacío".into());
                     }
-                    match component(task, &fields, &alerts, ui) {
+                    match component(task, &fields, &alerts, strict) {
                         Ok(item) => items.push(item),
                         Err(e) if strict => return Err(e),
                         Err(_) => {
@@ -280,7 +304,10 @@ fn parse(contents: &str, ui: Option<Ui>) -> Result<(Vec<Entry>, usize)> {
                             {
                                 for f in &fields {
                                     if let Some((name, value)) = f.split_once(':')
-                                        && name.eq_ignore_ascii_case("UID")
+                                        && name
+                                            .split(';')
+                                            .next()
+                                            .is_some_and(|key| key.eq_ignore_ascii_case("UID"))
                                     {
                                         exceptions.insert(unescape(value, false)?);
                                     }
@@ -313,27 +340,51 @@ fn parse(contents: &str, ui: Option<Ui>) -> Result<(Vec<Entry>, usize)> {
             }
         }
     }
-    if !stack.is_empty() || items.is_empty() && skipped == 0 {
+    if !stack.is_empty() || !definition.is_empty() || items.is_empty() && skipped == 0 {
         return Err("El archivo ICS está incompleto o no contiene eventos ni tareas".into());
     }
     if strict && (calendars != 1 || items.len() != 1) {
         return Err("Se necesita un único evento o tarea por recurso".into());
     }
     let before = items.len();
+    if strict
+        && !definitions.is_empty()
+        && (definitions.len() != 1 || !definitions.contains_key(items[0].tzid.as_str()))
+    {
+        return Err("VTIMEZONE ajeno al recurso".into());
+    }
+    for item in &mut items {
+        if let Some(definition) = definitions.get(item.tzid.as_str()) {
+            if definition.len() > 2048 {
+                if strict {
+                    return Err("Definición de zona demasiado extensa".into());
+                }
+                exceptions.insert(item.uid.clone());
+                continue;
+            }
+            item.vtimezone = definition.clone();
+            if let Err(e) = item.validate() {
+                if strict {
+                    return Err(e);
+                }
+                exceptions.insert(item.uid.clone());
+            }
+        }
+    }
     items.retain(|i| !exceptions.contains(&i.uid));
     skipped += before - items.len();
     Ok((items, skipped))
 }
 
 pub(super) fn remote(body: &str) -> Result<Entry> {
-    parse(body, None)?
+    parse(body, true)?
         .0
         .pop()
         .ok_or_else(|| "Falta el recurso CalDAV".into())
 }
 
-pub(super) fn import(db: &Db, contents: &str, ui: Ui) -> Result<String> {
-    let (mut items, skipped) = parse(contents, Some(ui))?;
+pub(super) fn import(db: &Db, contents: &str) -> Result<String> {
+    let (mut items, skipped) = parse(contents, false)?;
     let mut added = 0;
     db.write(|| {
         for item in &mut items {
@@ -377,8 +428,17 @@ pub(super) fn export(items: &[Entry]) -> Result<String> {
     }
     let mut out =
         String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Rustbird//Agenda//ES\r\n");
+    let mut definitions = HashSet::new();
     for item in items {
         item.validate()?;
+        if !item.vtimezone.is_empty() && definitions.insert(&item.tzid) {
+            for field in item.vtimezone.lines() {
+                let (name, value) = field.split_once(':').ok_or("Línea de zona no válida")?;
+                line(&mut out, name, value);
+            }
+        }
+    }
+    for item in items {
         let kind = if item.task { "VTODO" } else { "VEVENT" };
         line(&mut out, "BEGIN", kind);
         line(
@@ -406,6 +466,8 @@ pub(super) fn export(items: &[Entry]) -> Result<String> {
         ] {
             if value.len() == 8 {
                 line(&mut out, &format!("{name};VALUE=DATE"), value);
+            } else if !value.is_empty() && !item.tzid.is_empty() {
+                line(&mut out, &format!("{name};TZID={}", item.tzid), value);
             } else if !value.is_empty() {
                 line(&mut out, name, value);
             }

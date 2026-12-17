@@ -29,6 +29,13 @@ class RecipientCompleter final : public QCompleter {
     }
 };
 
+static QStringList otherEmails(const Obj &contact) {
+    QStringList addresses;
+    for (auto item : contact["other_emails"].toArray())
+        addresses.append(item.toString());
+    return addresses;
+}
+
 static Obj editContact(QWidget *parent, const Obj &c) {
     QDialog dialog(parent);
     dialog.setWindowTitle(c["id"].toInt() ? "Editar contacto" : "Nuevo contacto");
@@ -40,11 +47,17 @@ static Obj editContact(QWidget *parent, const Obj &c) {
     QLineEdit name(str(c, "name")), email(str(c, "email")), company(str(c, "company")),
         phone(str(c, "phone"));
     email.setPlaceholderText("nombre@ejemplo.es");
+    QPlainTextEdit others;
+    others.setAccessibleName("Otros correos");
+    others.setPlaceholderText("Una dirección por línea");
+    others.setPlainText(otherEmails(c).join('\n'));
+    others.setMaximumHeight(80);
     QPlainTextEdit notes;
     notes.setPlainText(str(c, "notes"));
     notes.setMaximumHeight(110);
     form->addRow("&Nombre", &name);
-    form->addRow("&Correo", &email);
+    form->addRow("&Correo principal", &email);
+    form->addRow("Otros co&rreos", &others);
     form->addRow("&Empresa", &company);
     form->addRow("&Teléfono", &phone);
     form->addRow("N&otas", &notes);
@@ -56,15 +69,25 @@ static Obj editContact(QWidget *parent, const Obj &c) {
     actions->addWidget(save);
     col->addLayout(actions);
     save->setDefault(true);
-    auto validate = [&] { save->setEnabled(!email.text().trimmed().isEmpty()); };
+    auto validate = [&] {
+        save->setEnabled(!email.text().trimmed().isEmpty() || !phone.text().trimmed().isEmpty());
+    };
+    QObject::connect(&phone, &QLineEdit::textChanged, &dialog, validate);
     QObject::connect(&email, &QLineEdit::textChanged, &dialog, validate);
     validate();
     QObject::connect(cancel, &QPushButton::clicked, &dialog, &QDialog::reject);
     QObject::connect(save, &QPushButton::clicked, &dialog, &QDialog::accept);
     if (!dialog.exec())
         return {};
-    return {{"id", c.value("id")}, {"name", name.text()}, {"email", email.text()},
-            {"company", company.text()}, {"phone", phone.text()}, {"notes", notes.toPlainText()}};
+    Array addresses;
+    for (const auto &line : others.toPlainText().split('\n')) {
+        auto address = line.trimmed();
+        if (!address.isEmpty())
+            addresses.append(address);
+    }
+    return {{"id", c.value("id")},         {"name", name.text()},       {"email", email.text()},
+            {"other_emails", addresses},   {"company", company.text()}, {"phone", phone.text()},
+            {"notes", notes.toPlainText()}};
 }
 
 static QString contactKey(const QString &s) {
@@ -125,11 +148,16 @@ static Obj contactsDialog(QWidget *parent, const Obj &o) {
     right->addLayout(person);
     auto summary = new QFormLayout;
     summary->setSpacing(12);
-    auto email = label(), company = label(), phone = label();
+    auto company = label(), phone = label();
+    auto email = new QComboBox;
+    email->setAccessibleName("Dirección para redactar");
+    email->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    email->setEditable(true);
+    email->lineEdit()->setReadOnly(true);
     summary->addRow(label("Correo", "muted"), email);
     summary->addRow(label("Empresa", "muted"), company);
     summary->addRow(label("Teléfono", "muted"), phone);
-    for (auto field : {name, email, company, phone}) {
+    for (auto field : {name, company, phone}) {
         field->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
         field->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     }
@@ -169,11 +197,13 @@ static Obj contactsDialog(QWidget *parent, const Obj &o) {
     for (auto value : o["rows"].toArray()) {
         auto c = value.toObject();
         auto title = str(c, "name");
-        auto text = (title.isEmpty() ? QString() : title + "\n") + str(c, "email");
+        auto text = (title.isEmpty() ? QString() : title + "\n") +
+                    (str(c, "email").isEmpty() ? str(c, "phone") : str(c, "email"));
         auto item = new QListWidgetItem(icon("user"), text, &list);
         item->setSizeHint({0, itemHeight});
         item->setData(Qt::UserRole, c);
         auto key = text + "\n" + str(c, "company") + "\n" + str(c, "phone");
+        key += "\n" + otherEmails(c).join('\n');
         item->setData(Qt::UserRole + 1, contactKey(key));
         if (c["id"] == o["selected"])
             list.setCurrentItem(item);
@@ -192,9 +222,24 @@ static Obj contactsDialog(QWidget *parent, const Obj &o) {
             field->setToolTip(text.toHtmlEscaped());
         };
         auto title = str(c, "name").isEmpty() ? str(c, "email") : str(c, "name");
+        if (title.isEmpty())
+            title = str(c, "phone");
+        write->setEnabled(!str(c, "email").isEmpty());
         avatar->setText(title.left(1).toUpper());
         value(name, title);
-        value(email, str(c, "email"));
+        email->clear();
+        email->addItem(str(c, "email"));
+        email->addItems(otherEmails(c));
+        auto query = contactKey(search.text().simplified());
+        if (query.isEmpty() && c["id"] == o["selected"])
+            query = contactKey(str(o, "selected_email"));
+        if (!query.isEmpty()) {
+            int index = email->findText(query, Qt::MatchFixedString);
+            if (index == -1 && !search.text().isEmpty())
+                index = email->findText(query, Qt::MatchContains);
+            if (index >= 0)
+                email->setCurrentIndex(index);
+        }
         value(company, str(c, "company"));
         value(phone, str(c, "phone"));
         notes->setPlainText(str(c, "notes"));
@@ -225,10 +270,11 @@ static Obj contactsDialog(QWidget *parent, const Obj &o) {
     };
     QObject::connect(&search, &QLineEdit::textChanged, &dialog, filter);
     QObject::connect(&list, &QListWidget::currentItemChanged, &dialog, show);
-    QObject::connect(new QShortcut(QKeySequence::Find, &dialog), &QShortcut::activated, &dialog, [&] {
-        search.setFocus();
-        search.selectAll();
-    });
+    QObject::connect(new QShortcut(QKeySequence::Find, &dialog), &QShortcut::activated, &dialog,
+                     [&] {
+                         search.setFocus();
+                         search.selectAll();
+                     });
     filter();
     search.setFocus();
 
@@ -247,8 +293,10 @@ static Obj contactsDialog(QWidget *parent, const Obj &o) {
         }
     };
     auto compose = [&] {
-        if (!current().isEmpty())
+        if (!current().isEmpty() && !email->currentText().isEmpty()) {
+            answer["email"] = email->currentText();
             submit("write");
+        }
     };
     add->setShortcut(QKeySequence::New);
     QObject::connect(add, &QPushButton::clicked, &dialog, [&] { editor({}); });
@@ -259,7 +307,10 @@ static Obj contactsDialog(QWidget *parent, const Obj &o) {
         QMessageBox confirm(QMessageBox::Question, "Eliminar contacto", "", QMessageBox::NoButton,
                             &dialog);
         confirm.setTextFormat(Qt::PlainText);
-        confirm.setText("¿Eliminar de la libreta a " + str(current(), "email") + "?");
+        confirm.setText("¿Eliminar la ficha de " +
+                        (str(current(), "email").isEmpty() ? str(current(), "phone")
+                                                           : str(current(), "email")) +
+                        " con todas sus direcciones?");
         auto cancel = confirm.addButton("Cancelar", QMessageBox::RejectRole);
         auto erase = confirm.addButton("Eliminar", QMessageBox::DestructiveRole);
         confirm.setDefaultButton(cancel);
@@ -268,8 +319,9 @@ static Obj contactsDialog(QWidget *parent, const Obj &o) {
             submit("delete");
     });
     QObject::connect(load, &QPushButton::clicked, &dialog, [&] {
-        auto path = QFileDialog::getOpenFileName(&dialog, "Importar contactos", {},
-                                                 "vCard (*.vcf *.VCF *.vcard);;Todos los archivos (*)");
+        auto path =
+            QFileDialog::getOpenFileName(&dialog, "Importar contactos", {},
+                                         "vCard (*.vcf *.VCF *.vcard);;Todos los archivos (*)");
         if (!path.isEmpty()) {
             answer["path"] = path;
             submit("import");

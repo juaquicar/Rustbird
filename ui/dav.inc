@@ -6,8 +6,10 @@ static Obj davDialog(QWidget *parent, const Obj &o) {
     auto col = boxLayout<Col>(&d, 24, 22, 12);
     col->addWidget(
         label(cards ? "Sincronizar contactos" : "Sincronizar calendario y tareas", "title"));
-    auto explain = label(cards ? "Usa la URL HTTPS de la libreta CardDAV de tu proveedor."
-                               : "Usa la URL HTTPS de la colección CalDAV de tu proveedor.",
+    auto explain = label(cards ? "Introduce la URL HTTPS de tu libreta o busca las libretas desde "
+                                 "la URL base de CardDAV."
+                               : "Introduce la URL HTTPS del calendario o busca los calendarios "
+                                 "desde la URL base de CalDAV.",
                          "muted");
     explain->setWordWrap(true);
     col->addWidget(explain);
@@ -28,8 +30,7 @@ static Obj davDialog(QWidget *parent, const Obj &o) {
     QCheckBox remember("Recordar en el llavero de Ubuntu");
     remember.setChecked(o["remember"].toBool());
     col->addWidget(&remember);
-    auto hint = label("Primero verás los cambios pendientes. Google necesita una autorización "
-                      "adicional que esta versión aún no ofrece.",
+    auto hint = label("Primero verás los cambios pendientes. Para usar Google abre Menú → Google.",
                       "muted");
     hint->setWordWrap(true);
     hint->setMinimumHeight(60);
@@ -39,6 +40,8 @@ static Obj davDialog(QWidget *parent, const Obj &o) {
          ok = button("Revisar cambios", {}, "primary");
     forget->setVisible(!str(o, "url").isEmpty());
     actions->addWidget(forget);
+    auto discover = button(cards ? "Buscar libretas" : "Buscar calendarios");
+    actions->addWidget(discover);
     actions->addStretch();
     actions->addWidget(cancel);
     actions->addWidget(ok);
@@ -67,25 +70,78 @@ static Obj davDialog(QWidget *parent, const Obj &o) {
         }
     });
     QObject::connect(cancel, &QPushButton::clicked, &d, &QDialog::reject);
-    QObject::connect(ok, &QPushButton::clicked, &d, [&] {
+    auto targetUrl = [&] {
         auto target = dav::collection(url.text().trimmed());
-        if (target.isEmpty()) {
-            hint->setText(
-                "Introduce una URL HTTPS directa sin contraseña, parámetros ni fragmentos.");
-            return;
-        }
         auto host = target.host().toLower();
-        if (host == "google.com" || host.endsWith(".google.com") ||
+        if (target.isEmpty()) {
+            hint->setText("Usa una URL HTTPS sin contraseña, parámetros ni fragmentos.");
+            return QUrl();
+        }
+        if (host == "google.com" || host.endsWith(".google.com") || host == "googleapis.com" ||
             host.endsWith(".googleapis.com")) {
-            hint->setText("Google requiere OAuth2 para esta colección. No uses aquí tu contraseña "
-                          "de Google.");
-            return;
+            hint->setText("Para autorizar Google usa Menú → Google. No introduzcas aquí tu "
+                          "contraseña de Google.");
+            return QUrl();
         }
         if (user.text().trimmed().isEmpty() || (password.text().isEmpty() && !saved())) {
             hint->setText("Escribe el nombre de usuario y la contraseña de este servicio.");
+            return QUrl();
+        }
+        return target;
+    };
+    QObject::connect(discover, &QPushButton::clicked, &d, [&] {
+        auto base = targetUrl();
+        if (base.isEmpty())
+            return;
+        if (password.text().isEmpty()) {
+            hint->setText("Escribe la contraseña para buscar en otras colecciones.");
             return;
         }
-        d.accept();
+        const Obj args{{"kind", str(o, "kind")},
+                       {"method", "discover"},
+                       {"user", user.text().trimmed()},
+                       {"password", password.text()}};
+        QSet<QUrl> visited;
+        while (!base.isEmpty() && visited.size() < 3 && !visited.contains(base)) {
+            visited.insert(base);
+            const auto response = dav::request(&d, args, base);
+            if (response["cancelled"].toBool())
+                return;
+            if (response.contains("error")) {
+                hint->setText(str(response, "error"));
+                return;
+            }
+            auto options = response["collections"].toArray();
+            if (!options.isEmpty()) {
+                QStringList names;
+                for (auto row : options) {
+                    auto item = row.toObject();
+                    names << str(item, "name") + " · " + QUrl(str(item, "url")).path();
+                }
+                bool picked = false;
+                const auto name = QInputDialog::getItem(
+                    &d, "Colecciones disponibles", "Elige la colección", names, 0, false, &picked);
+                if (!picked)
+                    return;
+                auto selected =
+                    dav::collection(str(options.at(names.indexOf(name)).toObject(), "url"));
+                if (selected.isEmpty())
+                    break;
+                QSignalBlocker block(&url);
+                url.setText(selected.toString(QUrl::FullyEncoded));
+                hint->setText("Colección seleccionada. Revisa los cambios antes de aplicarlos.");
+                return;
+            }
+            auto next = str(response, "home");
+            if (next.isEmpty())
+                next = str(response, "principal");
+            base = dav::collection(next);
+        }
+        hint->setText("No se encontraron colecciones. Introduce la URL directa de tu proveedor.");
+    });
+    QObject::connect(ok, &QPushButton::clicked, &d, [&] {
+        if (!targetUrl().isEmpty())
+            d.accept();
     });
     ok->setDefault(true);
     if (!d.exec())
@@ -118,10 +174,10 @@ static Obj davReview(QWidget *parent, const Obj &o) {
     const auto rows = o["rows"].toArray();
     col->addWidget(label(
         str(o, "kind") == "contacts" ? "Cambios en contactos" : "Cambios en la agenda", "title"));
-    auto host =
-        label(QUrl(str(o, "url")).host() + "   ·   " + QString::number(rows.size()) +
-                  " pendientes   ·   " + QString::number(o["skipped"].toInt()) + " incompatibles",
-              "muted");
+    auto host = label((str(o, "title").isEmpty() ? QUrl(str(o, "url")).host() : str(o, "title")) +
+                          "   ·   " + QString::number(rows.size()) + " pendientes   ·   " +
+                          QString::number(o["skipped"].toInt()) + " incompatibles",
+                      "muted");
     col->addWidget(host);
     auto hint = label("Solo se han seleccionado las altas del servidor. Revisa las versiones antes "
                       "de sustituir o eliminar datos.",
